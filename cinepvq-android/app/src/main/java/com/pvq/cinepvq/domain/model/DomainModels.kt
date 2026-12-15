@@ -9,7 +9,8 @@ data class Movie(
     val year: String = "",
     val episodeCurrent: String = "",
     val quality: String = "FHD",
-    val time: String = ""
+    val time: String = "",
+    val alternateSlugs: List<String> = emptyList()
 )
 
 data class MovieDetail(
@@ -29,7 +30,8 @@ data class MovieDetail(
     val actor: String = "",
     val categories: List<String> = emptyList(),
     val countries: List<String> = emptyList(),
-    val episodes: List<EpisodeServer> = emptyList()
+    val episodes: List<EpisodeServer> = emptyList(),
+    val alternateSlugs: List<String> = emptyList()
 ) {
     val parsedTitleAndPart: Pair<String, String?>
         get() {

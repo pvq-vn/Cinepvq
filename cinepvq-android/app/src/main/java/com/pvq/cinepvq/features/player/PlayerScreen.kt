@@ -596,7 +596,7 @@ fun PlayerScreen(
                                             modifier = Modifier.size(36.dp)
                                         ) {
                                             Icon(
-                                                imageVector = Icons.Default.ArrowBack,
+                                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                                                 contentDescription = "Thoát toàn màn hình",
                                                 tint = Color.White
                                             )
@@ -1117,7 +1117,7 @@ fun PlayerScreen(
                 }
 
                 // ── Center Buffering Spinner (Visible while video buffers & controls are hidden) ──
-                if (isBuffering && activeStream?.type == StreamType.HLS_DIRECT && !isLoadingStream && !isControlsVisible) {
+                if (isBuffering && errorMessage == null && activeStream?.type == StreamType.HLS_DIRECT && !isLoadingStream && !isControlsVisible) {
                     Box(
                         modifier = Modifier.fillMaxSize(),
                         contentAlignment = Alignment.Center
@@ -1144,7 +1144,7 @@ fun PlayerScreen(
                     movie = movie,
                     episode = episode,
                     isPlaying = isPlaying || (isBuffering && playWhenReady && !userPausedManually),
-                    isBuffering = isBuffering && activeStream?.type == StreamType.HLS_DIRECT,
+                    isBuffering = isBuffering && errorMessage == null && activeStream?.type == StreamType.HLS_DIRECT,
                     currentPositionMs = currentPositionMs,
                     durationMs = durationMs,
                     isFullscreen = isFullscreen,
@@ -1164,13 +1164,8 @@ fun PlayerScreen(
                     allEpisodes = effectiveEpisodes,
                     watchedEpisodes = watchedEpisodes,
                     onTogglePlayPause = {
-                        if (exoPlayer.isPlaying) {
-                            exoPlayer.pause()
-                            userPausedManually = true
-                        } else {
-                            exoPlayer.play()
-                            userPausedManually = false
-                        }
+                        playbackManager.togglePlayPause()
+                        userPausedManually = playbackManager.userPausedManually
                     },
                     onSeekTo = { posMs ->
                         currentPositionMs = posMs
@@ -1244,6 +1239,121 @@ fun PlayerScreen(
                         isControlsVisible = false
                     }
                 )
+
+                // ── Active-Stream Error Recovery Overlay (NEVER leave black screen + dead pause!) ──
+                if (errorMessage != null && !isLoadingStream) {
+                    val altSource = remember(availableSources, activeStream, errorMessage) {
+                        viewModel.getNextAlternativeSource()
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.82f))
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.widthIn(max = 360.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ErrorOutline,
+                                contentDescription = null,
+                                tint = CinepvqPrimaryLight,
+                                modifier = Modifier.size(34.dp)
+                            )
+                            Text(
+                                text = errorMessage ?: "Không thể phát nguồn video này",
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp,
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        userPausedManually = false
+                                        viewModel.retryCurrentStream()
+                                    },
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Thử lại", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
+
+                                if (altSource != null) {
+                                    Button(
+                                        onClick = {
+                                            userPausedManually = false
+                                            viewModel.switchToNextHealthySource()
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = CinepvqPrimary),
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.SwapHoriz,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Đổi sang ${altSource.name}",
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                } else if (availableSources.size > 1) {
+                                    Button(
+                                        onClick = { showSourcesSheet = true },
+                                        colors = ButtonDefaults.buttonColors(containerColor = CinepvqPrimary),
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Dns,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Chọn nguồn", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                            if (availableSources.size > 1 && altSource != null) {
+                                TextButton(
+                                    onClick = { showSourcesSheet = true },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                ) {
+                                    Text(
+                                        text = "Xem tất cả ${availableSources.size} nguồn phát",
+                                        color = CinepvqPrimaryLight,
+                                        fontSize = 11.5.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 

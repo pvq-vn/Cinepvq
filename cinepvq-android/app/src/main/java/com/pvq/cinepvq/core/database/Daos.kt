@@ -62,6 +62,9 @@ interface MovieCacheDao {
     @Query("SELECT * FROM movie_cache WHERE slug = :slug LIMIT 1")
     suspend fun getMovieBySlug(slug: String): MovieCacheEntity?
 
+    @Query("SELECT * FROM movie_cache ORDER BY cachedAt DESC LIMIT 500")
+    suspend fun getAllCachedMovies(): List<MovieCacheEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entity: MovieCacheEntity)
 

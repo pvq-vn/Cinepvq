@@ -14,15 +14,15 @@ export interface AppVersionResponse {
   forceUpdate: boolean;
 }
 
-const DEFAULT_VERSION_CODE = 7;
-const DEFAULT_VERSION_NAME = "1.2.3";
+const DEFAULT_VERSION_CODE = 8;
+const DEFAULT_VERSION_NAME = "1.2.4";
 const DEFAULT_TAG = `v${DEFAULT_VERSION_NAME}`;
 
 const DEFAULT_CHANGELOG = [
-  "Sửa triệt để nguồn phát PhimHDCSS trên Android và Web: trích xuất trực tiếp luồng HLS (HD/VSM + phụ đề) hoặc embed player thuần túy, chặn hoàn toàn việc hiển thị nguyên trang web phimhdcss.com/phimhdc.com trong WebView",
-  "Tự động quét bản cập nhật mới mỗi khi người dùng mở hoặc quay lại ứng dụng Android và hiển thị pop-up đề xuất cập nhật (vẫn giữ nút Kiểm tra cập nhật thủ công trong Cài đặt)",
-  "Khắc phục toàn bộ lỗi lệch schema trên Trang Quản Trị Hệ Thống (hiển thị chính xác số người dùng, phim, tập, lịch sử xem, yêu thích, xem sau, bình luận và BXH cache trên cả Web và App)",
-  "Bổ sung cột trạng thái tài khoản (018_users_status.sql) kèm phân quyền bảo mật cột trên Supabase và gửi Bearer token ổn định trên giao diện Admin Web",
+  "Khắc phục triệt để lỗi màn hình đen và treo Pause khi phát các nguồn VSMOV, PhimHDCSS và các nguồn có phụ đề rời nhờ nâng cấp pipeline phụ đề Media3 1.5+, chuẩn hóa WebVTT và bổ sung overlay khôi phục lỗi (Thử lại / Đổi nguồn nhanh)",
+  "Thiết kế và cập nhật bộ biểu tượng ứng dụng (Adaptive Launcher Icon) mới chuẩn nhận diện thương hiệu Cinepvq trên mọi phiên bản Android",
+  "Nâng cấp Thanh Tìm Kiếm: tự động gộp các bản phim trùng lặp thành 1 mục duy nhất với số tập đầy đủ nhất và hợp nhất toàn bộ nguồn phát (KKPhim1, PhimHDCSS, VSMOV, NguonC...)",
+  "Bổ sung tính năng tìm kiếm phim theo tên diễn viên (hỗ trợ tiếng Việt có dấu, không dấu và tên quốc tế) cùng tối ưu cấu hình Gradle sạch cảnh báo",
 ];
 
 async function fetchReleaseSha256(downloadUrl: string): Promise<string> {

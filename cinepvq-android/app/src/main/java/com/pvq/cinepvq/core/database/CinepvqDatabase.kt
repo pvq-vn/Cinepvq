@@ -15,7 +15,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         WatchLaterEntity::class,
         SearchHistoryEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class CinepvqDatabase : RoomDatabase() {
@@ -113,6 +113,13 @@ abstract class CinepvqDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE movie_cache ADD COLUMN actor TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE movie_cache ADD COLUMN director TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getInstance(context: Context): CinepvqDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -120,7 +127,7 @@ abstract class CinepvqDatabase : RoomDatabase() {
                     CinepvqDatabase::class.java,
                     "cinepvq_database"
                 )
-                    .addMigrations(MIGRATION_2_3)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
                     .fallbackToDestructiveMigration(false)
                     .build()
                 INSTANCE = instance

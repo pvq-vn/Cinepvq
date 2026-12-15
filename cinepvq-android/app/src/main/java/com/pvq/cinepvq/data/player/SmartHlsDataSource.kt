@@ -368,6 +368,97 @@ object HlsAdAndPngProcessor {
     }
 
     /**
+     * Normalizes WebVTT / SRT-in-WebVTT subtitle payloads (e.g. VSMOV `.vtt` files that use
+     * SRT comma decimal separators like `00:01:41,140 --> 00:01:43,470`) into strictly valid
+     * WebVTT so Media3's WebvttParser never drops cues or throws ParserException.
+     */
+    private val SRT_COMMA_TS_RE = Regex("""(\d{1,2}:\d{2}(?::\d{2})?),(\d{3})""")
+
+    fun normalizeWebVtt(rawText: String): String {
+        val noBom = rawText.removePrefix("\uFEFF")
+        val normalizedNewlines = noBom.replace("\r\n", "\n").replace('\r', '\n')
+        val fixedTimestamps = SRT_COMMA_TS_RE.replace(normalizedNewlines, "$1.$2")
+        val trimmedStart = fixedTimestamps.trimStart()
+        return if (trimmedStart.startsWith("WEBVTT")) {
+            trimmedStart
+        } else {
+            "WEBVTT\n\n$trimmedStart"
+        }
+    }
+
+    /**
+     * Computes domain-aware HTTP request headers for manifests, segments, and subtitles.
+     * - Strips foreign Referer/Origin for TikTok/ByteImg CDNs (prevents 403 hotlink blocks).
+     * - Auto-injects required Origin/Referer for streamvsmov.com, phimhdc.com, k-20.xyz, chophim.wtf.
+     */
+    fun resolveHeadersForUrl(
+        url: String,
+        defaultHeaders: Map<String, String>
+    ): Map<String, String> {
+        val host = getHostSafe(url)
+        val out = LinkedHashMap<String, String>()
+        defaultHeaders.forEach { (k, v) ->
+            if (!k.equals("User-Agent", ignoreCase = true) && v.isNotBlank()) {
+                out[k] = v
+            }
+        }
+
+        if (host.contains("ibyteimg.com") || host.contains("tiktokcdn.com")) {
+            out.keys.removeAll { it.equals("Referer", ignoreCase = true) || it.equals("Origin", ignoreCase = true) }
+            return out
+        }
+
+        val hasReferer = out.keys.any { it.equals("Referer", ignoreCase = true) }
+        val hasOrigin = out.keys.any { it.equals("Origin", ignoreCase = true) }
+
+        when {
+            host.contains("streamvsmov.com") || host.contains("vsmov.com") -> {
+                val origin = try {
+                    val u = URI(url)
+                    "${u.scheme}://${u.host}"
+                } catch (_: Exception) {
+                    "https://v8.streamvsmov.com"
+                }
+                val existingRef = out.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+                if (existingRef.isNullOrBlank() || (!existingRef.contains("vsmov", ignoreCase = true))) {
+                    out.keys.removeAll { it.equals("Referer", ignoreCase = true) }
+                    out["Referer"] = "$origin/"
+                }
+                val existingOrigin = out.entries.firstOrNull { it.key.equals("Origin", ignoreCase = true) }?.value
+                if (existingOrigin.isNullOrBlank() || (!existingOrigin.contains("vsmov", ignoreCase = true))) {
+                    out.keys.removeAll { it.equals("Origin", ignoreCase = true) }
+                    out["Origin"] = origin
+                }
+            }
+            host.contains("phimhdc.com") || host.contains("phimhdcss.com") -> {
+                if (!hasReferer) out["Referer"] = "https://phimhdcss.com/"
+                if (!hasOrigin) out["Origin"] = "https://phimhdcss.com"
+            }
+            host.contains("k-20.xyz") -> {
+                if (!hasReferer) out["Referer"] = "https://cinepvq.vercel.app/"
+                if (!hasOrigin) out["Origin"] = "https://cinepvq.vercel.app"
+            }
+            host.contains("chophim.wtf") -> {
+                if (!hasReferer) out["Referer"] = "https://chophim.wtf/"
+            }
+        }
+        return out
+    }
+
+    fun isDisguisedImageMagic(buf: ByteArray, validLen: Int): Boolean {
+        if (validLen < 4) return false
+        val b0 = buf[0].toInt() and 0xFF
+        val b1 = buf[1].toInt() and 0xFF
+        val b2 = buf[2].toInt() and 0xFF
+        val b3 = buf[3].toInt() and 0xFF
+        val isPng = b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47
+        val isGif = b0 == 0x47 && b1 == 0x49 && b2 == 0x46
+        val isJpg = b0 == 0xFF && b1 == 0xD8
+        val isWebp = b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46
+        return isPng || isGif || isJpg || isWebp
+    }
+
+    /**
      * Finds the starting MPEG-TS packet offset (0x47 sync byte repeated at +188 and +376)
      * inside an initial header buffer, returning 0 if already MPEG-TS or not a disguised image.
      */
@@ -381,21 +472,11 @@ object HlsAdAndPngProcessor {
             return 0
         }
 
-        val b0 = buf[0].toInt() and 0xFF
-        val b1 = buf[1].toInt() and 0xFF
-        val b2 = buf[2].toInt() and 0xFF
-        val b3 = buf[3].toInt() and 0xFF
-
-        val isPng = b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47
-        val isGif = b0 == 0x47 && b1 == 0x49 && b2 == 0x46
-        val isJpg = b0 == 0xFF && b1 == 0xD8
-        val isWebp = b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46
-
-        if (!isPng && !isGif && !isJpg && !isWebp) {
+        if (!isDisguisedImageMagic(buf, validLen)) {
             return 0
         }
 
-        val maxScan = min(validLen - 377, 8192)
+        val maxScan = min(validLen - 377, 16000)
         for (i in 1..maxScan) {
             if ((buf[i].toInt() and 0xFF) == 0x47 &&
                 (buf[i + 188].toInt() and 0xFF) == 0x47 &&
@@ -623,10 +704,15 @@ private class SmartHlsDataSource(
         val lower = url.lowercase()
 
         val isPhimHdcssEmbed = lower.contains("phimhdc.com/embed/")
-        val isManifestUrl = lower.contains(".m3u8") || lower.contains("/m3u8") ||
-            lower.contains("hls-proxy")
-        val isPotentialPngSegment = stripPng && !isManifestUrl && !isPhimHdcssEmbed && (
-            lower.contains(".png") ||
+        val isSubtitleUrl = lower.contains(".vtt") || lower.contains(".srt") ||
+            lower.contains("vtt=1") || lower.contains("/subtitle/")
+        val isManifestUrl = !isSubtitleUrl && (
+            lower.contains(".m3u8") || lower.contains("/m3u8") ||
+                lower.contains("hls-proxy")
+            )
+        val isPotentialPngSegment = !isManifestUrl && !isPhimHdcssEmbed && !isSubtitleUrl && (
+            stripPng ||
+                lower.contains(".png") ||
                 lower.contains(".jpg") ||
                 lower.contains(".jpeg") ||
                 lower.contains(".webp") ||
@@ -636,10 +722,10 @@ private class SmartHlsDataSource(
                 lower.contains("streamvsmov.com")
             )
 
-        val needsTextRewrite = isPhimHdcssEmbed || isManifestUrl
+        val needsTextRewrite = isPhimHdcssEmbed || isManifestUrl || isSubtitleUrl
 
-        // Fast 0ms in-memory manifest cache hit (skips full RTT on seek / revisit / source return)
-        val manifestCacheKey = if (needsTextRewrite) "$url|$stripAds|$stripPng" else null
+        // Fast 0ms in-memory manifest/subtitle cache hit (skips full RTT on seek / revisit / source return)
+        val manifestCacheKey = if (needsTextRewrite) "$url|$stripAds|$stripPng|$isSubtitleUrl" else null
         if (manifestCacheKey != null) {
             val cached = SmartHlsDataSourceFactory.getCachedManifest(manifestCacheKey)
             if (cached != null) {
@@ -659,12 +745,13 @@ private class SmartHlsDataSource(
             }
         }
 
+        val resolvedHeaders = HlsAdAndPngProcessor.resolveHeadersForUrl(url, defaultHeaders)
         val reqBuilder = Request.Builder()
             .url(url)
             .header("User-Agent", defaultUserAgent)
             .header("Accept", "*/*")
 
-        defaultHeaders.forEach { (k, v) ->
+        resolvedHeaders.forEach { (k, v) ->
             if (!k.equals("User-Agent", ignoreCase = true) && v.isNotBlank()) {
                 reqBuilder.header(k, v)
             }
@@ -673,7 +760,7 @@ private class SmartHlsDataSource(
             reqBuilder.header(k, v)
         }
 
-        // Apply HTTP Range header for direct passthrough streams (never for full-text manifest rewrite or PNG header probe)
+        // Apply HTTP Range header for direct passthrough streams (never for text rewrite or PNG header probe)
         if (!needsTextRewrite && !isPotentialPngSegment) {
             if (dataSpec.position > 0L || dataSpec.length != C.LENGTH_UNSET.toLong()) {
                 val rangeStart = dataSpec.position
@@ -688,12 +775,36 @@ private class SmartHlsDataSource(
 
         val call = client.newCall(reqBuilder.build())
         activeCall = call
-        val response = call.execute()
+        val response = try {
+            call.execute()
+        } catch (io: IOException) {
+            closeInternal()
+            if (isSubtitleUrl) {
+                // Never let a failed external subtitle kill or stall video playback!
+                val emptyVtt = "WEBVTT\n\n".toByteArray(Charsets.UTF_8)
+                bufferedBytes = emptyVtt
+                readOffset = 0
+                bytesRemaining = emptyVtt.size
+                opened = true
+                transferListeners.forEach { it.onTransferStart(this, dataSpec, true) }
+                return emptyVtt.size.toLong()
+            }
+            throw io
+        }
         activeResponse = response
 
         if (!response.isSuccessful) {
             val code = response.code
             closeInternal()
+            if (isSubtitleUrl) {
+                val emptyVtt = "WEBVTT\n\n".toByteArray(Charsets.UTF_8)
+                bufferedBytes = emptyVtt
+                readOffset = 0
+                bytesRemaining = emptyVtt.size
+                opened = true
+                transferListeners.forEach { it.onTransferStart(this, dataSpec, true) }
+                return emptyVtt.size.toLong()
+            }
             throw IOException("HTTP $code while loading $url")
         }
 
@@ -701,12 +812,21 @@ private class SmartHlsDataSource(
         responseHeaders = response.headers.toMultimap()
         val body = response.body ?: run {
             closeInternal()
+            if (isSubtitleUrl) {
+                val emptyVtt = "WEBVTT\n\n".toByteArray(Charsets.UTF_8)
+                bufferedBytes = emptyVtt
+                readOffset = 0
+                bytesRemaining = emptyVtt.size
+                opened = true
+                transferListeners.forEach { it.onTransferStart(this, dataSpec, true) }
+                return emptyVtt.size.toLong()
+            }
             throw IOException("Empty response body for $url")
         }
 
         val finalUrl = currentUri?.toString() ?: url
 
-        // ── Mode A: Tiny Manifest / FHDC Embed HTML (buffered once, ~10-60KB) ──
+        // ── Mode A: Tiny Manifest / WebVTT Subtitle / FHDC Embed HTML (buffered once, ~10-60KB) ──
         if (needsTextRewrite) {
             val rawBytes = body.bytes()
             response.close()
@@ -714,6 +834,10 @@ private class SmartHlsDataSource(
             activeCall = null
 
             val processed: ByteArray = when {
+                isSubtitleUrl -> {
+                    val rawSub = rawBytes.toString(Charsets.UTF_8)
+                    HlsAdAndPngProcessor.normalizeWebVtt(rawSub).toByteArray(Charsets.UTF_8)
+                }
                 isPhimHdcssEmbed -> {
                     val html = rawBytes.toString(Charsets.UTF_8)
                     val manifest = HlsAdAndPngProcessor.extractPhimHdcssManifestFromHtml(html)
@@ -728,12 +852,13 @@ private class SmartHlsDataSource(
                     val singleChildUrl = HlsAdAndPngProcessor.extractSingleVariantUrl(text, resolvedBase)
                     if (singleChildUrl != null) {
                         try {
+                            val childHeaders = HlsAdAndPngProcessor.resolveHeadersForUrl(singleChildUrl, defaultHeaders)
                             val childReq = Request.Builder()
                                 .url(singleChildUrl)
                                 .header("User-Agent", defaultUserAgent)
                                 .header("Accept", "*/*")
                                 .apply {
-                                    defaultHeaders.forEach { (k, v) ->
+                                    childHeaders.forEach { (k, v) ->
                                         if (!k.equals("User-Agent", ignoreCase = true) && v.isNotBlank()) {
                                             header(k, v)
                                         }
@@ -783,18 +908,22 @@ private class SmartHlsDataSource(
             return requestedLen.toLong()
         }
 
-        // ── Mode B: Streaming PNG-Header Unwrap (only peeks <= 8KB, ZERO full-segment stall!) ──
+        // ── Mode B: Streaming PNG-Header Unwrap (only peeks header bytes, ZERO full-segment stall!) ──
         val inputStream = body.byteStream()
         activeStream = inputStream
         val contentLen = body.contentLength()
 
         if (isPotentialPngSegment) {
-            val headerProbe = ByteArray(8192)
+            val headerProbe = ByteArray(16384)
             var filled = 0
-            while (filled < 2048) {
+            while (filled < headerProbe.size) {
                 val n = inputStream.read(headerProbe, filled, headerProbe.size - filled)
                 if (n <= 0) break
                 filled += n
+                // Fast exit for normal raw MPEG-TS segments (starts with 0x47, not a disguised image!)
+                if (filled >= 4 && !HlsAdAndPngProcessor.isDisguisedImageMagic(headerProbe, filled)) {
+                    break
+                }
                 val earlySteg = HlsAdAndPngProcessor.detectFirstStegChunk(headerProbe, filled)
                 if (earlySteg != null) break
                 if (filled >= 1024 && HlsAdAndPngProcessor.findTsSyncOffsetInHeader(headerProbe, filled) > 0) {

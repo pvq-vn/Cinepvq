@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Monochrome Stylized Brand "C" Arc (Android 13+ Themed Icon) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M74.4,40.4C70.0,33.2 62.4,28.8 53.8,28.8C39.9,28.8 28.6,40.1 28.6,54.0C28.6,67.9 39.9,79.2 53.8,79.2C62.4,79.2 70.0,74.8 74.4,67.6C75.3,66.1 74.8,64.1 73.3,63.2L71.2,61.9C69.7,61.0 67.8,61.5 66.9,63.0C64.1,67.6 59.2,70.5 53.8,70.5C44.7,70.5 37.3,63.1 37.3,54.0C37.3,44.9 44.7,37.5 53.8,37.5C59.2,37.5 64.1,40.4 66.9,45.0C67.8,46.5 69.7,47.0 71.2,46.1L73.3,44.8C74.8,43.9 75.3,41.9 74.4,40.4Z" />
+
+    <!-- Monochrome Cinema Play Emblem -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M48.0,42.8C48.0,41.1 49.8,40.0 51.3,40.9L68.8,51.2C70.3,52.1 70.3,54.3 68.8,55.2L51.3,65.5C49.8,66.4 48.0,65.3 48.0,63.6Z" />
+
+    <!-- Monochrome Accent Dot -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M75.5,54.0m-2.5,0a2.5,2.5 0,1 1,5.0 0a2.5,2.5 0,1 1,-5.0 0" />
+</vector>

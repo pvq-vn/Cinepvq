@@ -421,11 +421,30 @@ class PlaybackManager(
 
                 override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                     _isBuffering.value = false
+                    _isPlaying.value = false
                     stallWatchdogJob?.cancel()
+                    val currentSrc = _activeStream.value
+                    android.util.Log.e(
+                        "PlaybackManager",
+                        "ExoPlayer error on source=${currentSrc?.sourceId} (${currentSrc?.displayName}) code=${error.errorCodeName}: ${error.message}",
+                        error
+                    )
                     if (isAutoSwitchSourceEnabled) {
-                        triggerAutomaticSourceFailover(error.message ?: "Lỗi phát luồng video")
+                        triggerAutomaticSourceFailover(error.message ?: error.errorCodeName)
                     } else {
-                        _errorMessage.value = "Nguồn phát này đang gặp sự cố. Bạn có thể chọn Đổi nguồn phát khác."
+                        if (currentSrc != null) {
+                            failedSourceIdsForEpisode.add(currentSrc.sourceId)
+                        }
+                        val srcLabel = currentSrc?.displayName?.ifBlank { currentSrc.name } ?: "hiện tại"
+                        val friendlyReason = when (error.errorCode) {
+                            androidx.media3.common.PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> "máy chủ từ chối kết nối"
+                            androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                            androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "mất kết nối mạng hoặc quá thời gian tải"
+                            androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+                            androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED -> "định dạng luồng video không hợp lệ"
+                            else -> "nguồn tạm thời không khả dụng"
+                        }
+                        _errorMessage.value = "Không thể phát $srcLabel ($friendlyReason). Vui lòng thử lại hoặc chuyển nguồn khác."
                     }
                 }
             })
@@ -487,7 +506,8 @@ class PlaybackManager(
                 episodeSlug = ep.slug,
                 serverName = srvSnapshot,
                 fallbackM3u8 = VideoSourceRepository.extractDirectM3u8(ep.m3u8Url),
-                fallbackEmbed = ep.embed
+                fallbackEmbed = ep.embed,
+                alternateSlugs = m?.alternateSlugs ?: emptyList()
             )
             if (currentSlug != slugSnapshot || currentEpisodeSlug != epSlugSnapshot) return@launch
             if (resolved.isNotEmpty()) {
@@ -500,7 +520,11 @@ class PlaybackManager(
                     pendingPlayWhenReady = !userPausedManually
                     _activeStream.value = candidate
                     preparePlayerWithStream(candidate, capturedPos)
+                } else {
+                    _errorMessage.value = "Tất cả nguồn phát cho tập này hiện đang gặp sự cố. Vui lòng thử lại sau."
                 }
+            } else {
+                _errorMessage.value = "Không thể phát luồng video. Vui lòng thử lại hoặc chọn nguồn khác."
             }
         }
     }
@@ -739,11 +763,13 @@ class PlaybackManager(
             }
 
             // Check TTL cache first (instant even for VSMOV / PhimHDCSS / ChoPhim / K20!)
+            val altSlugs = detail?.alternateSlugs ?: emptyList()
             val cachedSources = videoSourceRepository.getCachedStreams(
                 slug = slug,
                 episode = epNum,
                 episodeSlug = targetEp.slug,
-                serverName = resolvedServerName
+                serverName = resolvedServerName,
+                alternateSlugs = altSlugs
             )
 
             if (!cachedSources.isNullOrEmpty()) {
@@ -786,7 +812,8 @@ class PlaybackManager(
                         episodeSlug = targetEp.slug,
                         serverName = resolvedServerName,
                         fallbackM3u8 = effectiveM3u8,
-                        fallbackEmbed = effectiveEmbed
+                        fallbackEmbed = effectiveEmbed,
+                        alternateSlugs = altSlugs
                     )
                     if (currentSlug == slug && currentEpisodeSlug == targetEp.slug && fullSources.isNotEmpty()) {
                         _availableSources.value = fullSources
@@ -807,7 +834,8 @@ class PlaybackManager(
                 episodeSlug = targetEp.slug,
                 serverName = resolvedServerName,
                 fallbackM3u8 = effectiveM3u8,
-                fallbackEmbed = effectiveEmbed
+                fallbackEmbed = effectiveEmbed,
+                alternateSlugs = altSlugs
             )
 
             _availableSources.value = sources
@@ -859,7 +887,8 @@ class PlaybackManager(
                 serverName = serverName,
                 episodeSlug = nextEp.slug,
                 fallbackM3u8 = nextM3u8,
-                fallbackEmbed = nextEp.embed
+                fallbackEmbed = nextEp.embed,
+                alternateSlugs = movieDetail.alternateSlugs
             )
         }
     }
@@ -868,28 +897,41 @@ class PlaybackManager(
         stallWatchdogJob?.cancel()
         recentRebufferTimestamps.clear()
         hasRenderedFirstFrameForStream = false
+        _errorMessage.value = null
 
         if (stream.type == StreamType.HLS_DIRECT) {
             _isBuffering.value = true
+            // Always reset ExoPlayer cleanly before attaching a new stream (prevents stuck IDLE/error state)
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
+
             val targetUrl = stream.rawUrl?.ifBlank { null } ?: stream.url
             val isPhimHdcssFhdc = targetUrl.contains("phimhdc.com/embed/", ignoreCase = true)
+            val isVsmovStream = stream.name.equals("VSMOV", ignoreCase = true) ||
+                targetUrl.contains("streamvsmov.com", ignoreCase = true) ||
+                targetUrl.contains("vsmov.com", ignoreCase = true)
 
             val smartFactory = SmartHlsDataSourceFactory(
                 defaultHeaders = stream.headers,
                 stripAds = true,
-                stripPng = stream.stripPng || isPhimHdcssFhdc,
+                stripPng = stream.stripPng || isPhimHdcssFhdc || isVsmovStream,
                 okHttpClient = com.pvq.cinepvq.CinepvqApp.instance.networkModule.mediaOkHttpClient
             )
 
-            val subtitleConfigs = stream.subtitles.mapIndexed { idx, sub ->
-                val subUrl = sub.rawUrl?.ifBlank { null } ?: sub.url
+            val validSubs = stream.subtitles.mapNotNull { sub ->
+                val subUrl = (sub.rawUrl?.ifBlank { null } ?: sub.url).trim()
+                if (subUrl.startsWith("http://") || subUrl.startsWith("https://")) {
+                    sub to subUrl
+                } else null
+            }
+            val subtitleConfigs = validSubs.mapIndexed { idx, (sub, subUrl) ->
                 val isVietnamese = sub.lang.equals("vi", ignoreCase = true)
                 MediaItem.SubtitleConfiguration.Builder(android.net.Uri.parse(subUrl))
                     .setMimeType(MimeTypes.TEXT_VTT)
                     .setLanguage(sub.lang)
                     .setLabel(sub.label)
                     .setSelectionFlags(
-                        if (isVietnamese || (idx == 0 && stream.subtitles.none { it.lang.equals("vi", ignoreCase = true) })) {
+                        if (isVietnamese || (idx == 0 && validSubs.none { it.first.lang.equals("vi", ignoreCase = true) })) {
                             C.SELECTION_FLAG_DEFAULT
                         } else 0
                     )
@@ -901,33 +943,28 @@ class PlaybackManager(
                 targetUrl.contains("hls-proxy", ignoreCase = true) ||
                 isPhimHdcssFhdc
 
-            val loadErrorPolicy = androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy(4)
+            val loadErrorPolicy = androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy(3)
 
-            val mediaSource = if (isHlsUrl) {
+            val mediaSource = if (isHlsUrl && subtitleConfigs.isEmpty()) {
                 val baseHlsItem = MediaItem.Builder()
                     .setUri(targetUrl)
                     .setMimeType(MimeTypes.APPLICATION_M3U8)
                     .build()
-                val hlsSource = androidx.media3.exoplayer.hls.HlsMediaSource.Factory(smartFactory)
+                androidx.media3.exoplayer.hls.HlsMediaSource.Factory(smartFactory)
                     .setAllowChunklessPreparation(true)
                     .setLoadErrorHandlingPolicy(loadErrorPolicy)
                     .createMediaSource(baseHlsItem)
-
-                if (subtitleConfigs.isEmpty()) {
-                    hlsSource
-                } else {
-                    val subFactory = androidx.media3.exoplayer.source.SingleSampleMediaSource.Factory(smartFactory)
-                        .setTreatLoadErrorsAsEndOfStream(true)
-                    val allSources = Array<androidx.media3.exoplayer.source.MediaSource>(1 + subtitleConfigs.size) { i ->
-                        if (i == 0) hlsSource
-                        else subFactory.createMediaSource(subtitleConfigs[i - 1], C.TIME_UNSET)
-                    }
-                    androidx.media3.exoplayer.source.MergingMediaSource(*allSources)
-                }
             } else {
+                // Media3 1.5+ DefaultMediaSourceFactory delegates APPLICATION_M3U8 to HlsMediaSource
+                // AND transcodes external WebVTT subtitles during extraction (SubtitleExtractor ->
+                // application/x-media3-cues) with suppressPrepareError=true so TextRenderer never
+                // throws IllegalStateException and broken subtitles never kill video playback!
                 val mediaItem = MediaItem.Builder()
                     .setUri(targetUrl)
                     .apply {
+                        if (isHlsUrl) {
+                            setMimeType(MimeTypes.APPLICATION_M3U8)
+                        }
                         if (subtitleConfigs.isNotEmpty()) {
                             setSubtitleConfigurations(subtitleConfigs)
                         }
@@ -979,25 +1016,68 @@ class PlaybackManager(
     }
 
     fun switchStream(source: StreamSource) {
-        if (source.sourceId == _activeStream.value?.sourceId) return
-        val capturedPos = if (_activeStream.value?.type == StreamType.HLS_DIRECT && exoPlayer.currentPosition > 0L) {
+        val prev = _activeStream.value
+        val wasErrored = _errorMessage.value != null || exoPlayer.playerError != null
+        if (source.sourceId == prev?.sourceId && !wasErrored) return
+
+        val capturedPos = if (prev?.type == StreamType.HLS_DIRECT && exoPlayer.currentPosition > 0L) {
             exoPlayer.currentPosition
         } else {
             _currentPositionMs.value
         }
-        val wasPlaying = if (_activeStream.value?.type == StreamType.HLS_DIRECT) {
+        val wasPlaying = if (wasErrored) {
+            true
+        } else if (prev?.type == StreamType.HLS_DIRECT) {
             if (exoPlayer.playbackState == Player.STATE_READY) exoPlayer.isPlaying else !userPausedManually
         } else {
             !userPausedManually
         }
 
-        if (_activeStream.value?.type == StreamType.HLS_DIRECT && exoPlayer.duration > 0 && capturedPos > 0) {
+        if (prev?.type == StreamType.HLS_DIRECT && exoPlayer.duration > 0 && capturedPos > 0) {
             recordProgress(currentEpisodeSlug, capturedPos, exoPlayer.duration)
         }
 
+        _errorMessage.value = null
+        if (wasErrored) userPausedManually = false
         pendingPlayWhenReady = wasPlaying
         _activeStream.value = source
         preparePlayerWithStream(source, capturedPos)
+    }
+
+    fun retryCurrentStream() {
+        val current = _activeStream.value
+        if (current != null) {
+            val capturedPos = if (current.type == StreamType.HLS_DIRECT && exoPlayer.currentPosition > 0L) {
+                exoPlayer.currentPosition
+            } else {
+                _currentPositionMs.value
+            }
+            failedSourceIdsForEpisode.remove(current.sourceId)
+            _errorMessage.value = null
+            userPausedManually = false
+            pendingPlayWhenReady = true
+            preparePlayerWithStream(current, capturedPos)
+        } else if (currentSlug.isNotBlank() && currentEpisodeSlug.isNotBlank()) {
+            playMovie(
+                slug = currentSlug,
+                episodeSlug = currentEpisodeSlug,
+                serverName = currentServerName,
+                initialEmbedUrl = currentEmbedUrl,
+                resumePositionMs = _currentPositionMs.value
+            )
+        }
+    }
+
+    fun getNextAlternativeSource(): StreamSource? {
+        val currentId = _activeStream.value?.sourceId
+        val sources = _availableSources.value.filter { it.isAvailable && it.sourceId != currentId }
+        return sources.firstOrNull { it.sourceId !in failedSourceIdsForEpisode } ?: sources.firstOrNull()
+    }
+
+    fun switchToNextHealthySource(): Boolean {
+        val next = getNextAlternativeSource() ?: return false
+        switchStream(next)
+        return true
     }
 
     fun selectServer(index: Int) {
@@ -1151,6 +1231,16 @@ class PlaybackManager(
         if (_activeStream.value?.type == StreamType.EMBED) {
             setEmbedPlayingState(true)
         } else {
+            val needsReprepare = _errorMessage.value != null ||
+                exoPlayer.playerError != null ||
+                exoPlayer.playbackState == Player.STATE_IDLE
+            if (needsReprepare && _activeStream.value != null) {
+                retryCurrentStream()
+                return
+            }
+            if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                exoPlayer.seekTo(0L)
+            }
             exoPlayer.play()
         }
         userPausedManually = false

@@ -198,16 +198,23 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
         slug: String,
         episode: Int,
         episodeSlug: String?,
-        serverName: String?
-    ): String = "${slug.lowercase()}|$episode|${episodeSlug?.lowercase() ?: ""}|${serverName?.lowercase() ?: ""}"
+        serverName: String?,
+        alternateSlugs: List<String> = emptyList()
+    ): String {
+        val altPart = if (alternateSlugs.isEmpty()) "" else "|" + alternateSlugs.map { it.lowercase() }.sorted().joinToString(",")
+        return "${slug.lowercase()}|$episode|${episodeSlug?.lowercase() ?: ""}|${serverName?.lowercase() ?: ""}$altPart"
+    }
 
     fun getCachedStreams(
         slug: String,
         episode: Int = 1,
         episodeSlug: String? = null,
-        serverName: String? = null
+        serverName: String? = null,
+        alternateSlugs: List<String> = emptyList()
     ): List<StreamSource>? {
-        val entry = streamCache[cacheKey(slug, episode, episodeSlug, serverName)] ?: return null
+        val entry = streamCache[cacheKey(slug, episode, episodeSlug, serverName, alternateSlugs)]
+            ?: streamCache[cacheKey(slug, episode, episodeSlug, serverName)]
+            ?: return null
         return if (entry.expiresAtMs > System.currentTimeMillis()) entry.sources else null
     }
 
@@ -220,9 +227,10 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
         serverName: String? = null,
         episodeSlug: String? = null,
         fallbackM3u8: String? = null,
-        fallbackEmbed: String? = null
+        fallbackEmbed: String? = null,
+        alternateSlugs: List<String> = emptyList()
     ) {
-        if (getCachedStreams(slug, episode, episodeSlug, serverName) != null) return
+        if (getCachedStreams(slug, episode, episodeSlug, serverName, alternateSlugs) != null) return
         try {
             resolveStreams(
                 slug = slug,
@@ -233,7 +241,8 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
                 serverName = serverName,
                 episodeSlug = episodeSlug,
                 fallbackM3u8 = fallbackM3u8,
-                fallbackEmbed = fallbackEmbed
+                fallbackEmbed = fallbackEmbed,
+                alternateSlugs = alternateSlugs
             )
         } catch (_: Exception) {}
     }
@@ -248,11 +257,18 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
         episodeSlug: String? = null,
         fallbackM3u8: String? = null,
         fallbackEmbed: String? = null,
+        alternateSlugs: List<String> = emptyList(),
         forceRefresh: Boolean = false
     ): List<StreamSource> = coroutineScope {
-        val key = cacheKey(slug, episode, episodeSlug, serverName)
+        val allCandidateSlugs = (listOf(slug) + alternateSlugs)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+        val key = cacheKey(slug, episode, episodeSlug, serverName, allCandidateSlugs.drop(1))
         if (!forceRefresh) {
-            getCachedStreams(slug, episode, episodeSlug, serverName)?.let { return@coroutineScope it }
+            getCachedStreams(slug, episode, episodeSlug, serverName, allCandidateSlugs.drop(1))?.let {
+                return@coroutineScope it
+            }
         }
 
         val cleanM3u8 = extractDirectM3u8(fallbackM3u8) ?: extractDirectM3u8(fallbackEmbed)
@@ -264,23 +280,27 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
 
         val streamList = mutableListOf<StreamSource>()
 
-        // 1. Primary: Single lightweight request (~2KB JSON) to Cinepvq backend resolver
-        //    (runs all 6 adapters in parallel on server fiber, sparing mobile bandwidth & CPU!)
-        val backendSources = withTimeoutOrNull(5000L) {
-            fetchFromBackendResolver(
-                slug = slug,
-                title = title,
-                episode = episode,
-                season = season,
-                type = type,
-                serverName = serverName,
-                episodeSlug = episodeSlug,
-                knownHlsUrl = cleanM3u8,
-                nguoncEmbedUrl = backendHintEmbed
-            )
-        } ?: emptyList()
-
-        streamList.addAll(backendSources)
+        // 1. Primary: Query backend resolver for primary slug (and up to 1 alternate slug in parallel when merged!)
+        val backendDeferreds = allCandidateSlugs.take(2).mapIndexed { idx, candidateSlug ->
+            async {
+                withTimeoutOrNull(5000L) {
+                    fetchFromBackendResolver(
+                        slug = candidateSlug,
+                        title = title,
+                        episode = episode,
+                        season = season,
+                        type = type,
+                        serverName = serverName,
+                        episodeSlug = episodeSlug,
+                        knownHlsUrl = if (idx == 0) cleanM3u8 else null,
+                        nguoncEmbedUrl = if (idx == 0) backendHintEmbed else null
+                    )
+                } ?: emptyList()
+            }
+        }
+        backendDeferreds.forEach { deferred ->
+            streamList.addAll(deferred.await())
+        }
 
         // 2. On-device fallback extractors: ONLY run for sources NOT already provided by backend
         //    (cuts mobile background HTTP traffic by ~85% while keeping full offline/direct resilience!)
@@ -290,19 +310,31 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
         val needNguonc = streamList.none { it.name == "NguonC" }
 
         val vsmovDeferred = if (needVsmov) {
-            async { withTimeoutOrNull(4000L) { fetchVsmovDirectHls(slug, episode, episodeSlug, serverName) } }
+            async {
+                withTimeoutOrNull(4500L) {
+                    fetchVsmovDirectHls(slug, title, episode, episodeSlug, serverName, allCandidateSlugs.drop(1))
+                }
+            }
         } else null
         val choPhimDeferred = if (needChoPhim) {
-            async { withTimeoutOrNull(4000L) { fetchChoPhimDirectHls(slug, title, episode, episodeSlug, serverName, cleanM3u8) } }
+            async {
+                withTimeoutOrNull(4000L) {
+                    fetchChoPhimDirectHls(slug, title, episode, episodeSlug, serverName, cleanM3u8)
+                }
+            }
         } else null
         val phimHdcssDeferred = if (needPhimHdcss) {
-            async { withTimeoutOrNull(4500L) { fetchPhimHdcssDirectHls(slug, title, episode, serverName, directPhimHdcssWatchUrl) } }
+            async {
+                withTimeoutOrNull(4500L) {
+                    fetchPhimHdcssDirectHls(slug, title, episode, serverName, directPhimHdcssWatchUrl)
+                }
+            }
         } else null
         val nguoncDeferred = if (needNguonc) {
             async {
-                withTimeoutOrNull(3000L) {
+                withTimeoutOrNull(3800L) {
                     if (initialNguoncEmbed != null) initialNguoncEmbed
-                    else fetchNguonCEmbed(slug, episode, episodeSlug)
+                    else fetchNguonCEmbed(slug, title, episode, episodeSlug, allCandidateSlugs.drop(1))
                 }
             }
         } else null
@@ -507,6 +539,32 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
                             else -> s.priority
                         }
 
+                        val mergedHeaders = (s.headers ?: emptyMap()).toMutableMap()
+                        if ((finalUrl.contains("streamvsmov.com", ignoreCase = true) ||
+                                finalUrl.contains("vsmov.com", ignoreCase = true)) &&
+                            !mergedHeaders.keys.any { it.equals("Origin", ignoreCase = true) }
+                        ) {
+                            try {
+                                val u = URI(finalUrl)
+                                val origin = "${u.scheme}://${u.host}"
+                                mergedHeaders["Origin"] = origin
+                                if (!mergedHeaders.keys.any { it.equals("Referer", ignoreCase = true) }) {
+                                    mergedHeaders["Referer"] = "$origin/"
+                                }
+                            } catch (_: Exception) {}
+                        }
+                        if (finalUrl.contains("phimhdc.com", ignoreCase = true) &&
+                            !mergedHeaders.keys.any { it.equals("Referer", ignoreCase = true) }
+                        ) {
+                            mergedHeaders["Referer"] = "https://phimhdcss.com/"
+                            mergedHeaders["Origin"] = "https://phimhdcss.com"
+                        }
+
+                        val needsPngUnwrap = s.stripPng == true ||
+                            cleanName == "VSMOV" ||
+                            finalUrl.contains("streamvsmov.com", ignoreCase = true) ||
+                            finalUrl.contains("phimhdc.com/embed/", ignoreCase = true)
+
                         list.add(
                             StreamSource(
                                 sourceId = s.sourceId,
@@ -519,9 +577,9 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
                                 quality = s.quality,
                                 serverName = s.serverName,
                                 isAvailable = s.isAvailable,
-                                headers = s.headers ?: emptyMap(),
+                                headers = mergedHeaders,
                                 subtitles = resolvedSubtitles,
-                                stripPng = s.stripPng == true,
+                                stripPng = needsPngUnwrap,
                                 adFree = s.adFree == true
                             )
                         )
@@ -536,24 +594,81 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
 
     private suspend fun fetchVsmovDirectHls(
         slug: String,
+        title: String?,
         episodeNumber: Int,
         episodeSlug: String?,
-        serverName: String?
+        serverName: String?,
+        alternateSlugs: List<String> = emptyList()
     ): StreamSource? = withContext(Dispatchers.IO) {
         try {
-            val slugKey = slug.lowercase()
-            val body = vsmovApiCache[slugKey]?.takeIf { it.second > System.currentTimeMillis() }?.first ?: run {
+            val slugsToTry = (listOf(slug) + alternateSlugs)
+                .map { it.trim().lowercase() }
+                .filter { it.isNotBlank() }
+                .distinct()
+
+            var body: String? = null
+            for (candSlug in slugsToTry) {
+                val cached = vsmovApiCache[candSlug]?.takeIf { it.second > System.currentTimeMillis() }?.first
+                if (cached != null) {
+                    body = cached
+                    break
+                }
                 val apiReq = Request.Builder()
-                    .url("https://vsmov.com/api/phim/$slug")
+                    .url("https://vsmov.com/api/phim/$candSlug")
                     .header("User-Agent", DESKTOP_UA)
                     .build()
-                val fetched = networkModule.mediaOkHttpClient.newCall(apiReq).execute().use { res ->
-                    if (!res.isSuccessful) return@withContext null
-                    res.body?.string() ?: return@withContext null
+                val fetched = try {
+                    networkModule.mediaOkHttpClient.newCall(apiReq).execute().use { res ->
+                        if (res.isSuccessful) res.body?.string()?.takeIf { it.contains("\"episodes\"") } else null
+                    }
+                } catch (_: Exception) {
+                    null
                 }
-                vsmovApiCache[slugKey] = fetched to (System.currentTimeMillis() + CACHE_TTL_MS)
-                fetched
+                if (fetched != null) {
+                    vsmovApiCache[candSlug] = fetched to (System.currentTimeMillis() + CACHE_TTL_MS)
+                    body = fetched
+                    break
+                }
             }
+
+            // Fallback: search VSMOV by title when slug differs (e.g. English KKPhim slug vs Vietnamese VSMOV slug)
+            if (body == null && !title.isNullOrBlank()) {
+                try {
+                    val searchReq = Request.Builder()
+                        .url("https://vsmov.com/api/tim-kiem?keyword=${URLEncoder.encode(title.trim(), "UTF-8")}")
+                        .header("User-Agent", DESKTOP_UA)
+                        .build()
+                    val searchJson = networkModule.mediaOkHttpClient.newCall(searchReq).execute().use { res ->
+                        if (res.isSuccessful) res.body?.string() else null
+                    }
+                    if (!searchJson.isNullOrBlank()) {
+                        val sObj = networkModule.json.parseToJsonElement(searchJson).jsonObject
+                        val sItems = sObj["items"]?.jsonArray ?: sObj["data"]?.jsonObject?.get("items")?.jsonArray
+                        val normTitle = normalizeAsciiSlug(title)
+                        val matchedSlug = sItems?.firstOrNull { el ->
+                            val o = el.jsonObject
+                            val itemName = o["name"]?.jsonPrimitive?.contentOrNull ?: ""
+                            val itemSlug = o["slug"]?.jsonPrimitive?.contentOrNull ?: ""
+                            normalizeAsciiSlug(itemName) == normTitle || normalizeAsciiSlug(itemSlug) == normTitle
+                        }?.jsonObject?.get("slug")?.jsonPrimitive?.contentOrNull
+                        if (!matchedSlug.isNullOrBlank()) {
+                            val dReq = Request.Builder()
+                                .url("https://vsmov.com/api/phim/$matchedSlug")
+                                .header("User-Agent", DESKTOP_UA)
+                                .build()
+                            val fetched = networkModule.mediaOkHttpClient.newCall(dReq).execute().use { res ->
+                                if (res.isSuccessful) res.body?.string()?.takeIf { it.contains("\"episodes\"") } else null
+                            }
+                            if (fetched != null) {
+                                vsmovApiCache[slug.lowercase()] = fetched to (System.currentTimeMillis() + CACHE_TTL_MS)
+                                body = fetched
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+
+            if (body.isNullOrBlank()) return@withContext null
 
             val root = networkModule.json.parseToJsonElement(body).jsonObject
             val episodesArray = root["episodes"]?.jsonArray ?: return@withContext null
@@ -655,7 +770,22 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
             if (masterUrl.isBlank()) {
                 masterUrl = Regex("""https?://[^"'\s<>]+\.m3u8[^"'\s<>]*""").find(html)?.value ?: ""
             }
-            if (masterUrl.isBlank()) return@withContext null
+            if (masterUrl.isBlank()) {
+                // Graceful fallback to VSMOV embed iframe when direct master extraction fails
+                val (cleanName, cleanDisplay) = cleanSourceName("vsmov_embed", "VSMOV", "VSMOV", matchedGroupName, embedUrl)
+                return@withContext StreamSource(
+                    sourceId = "vsmov_embed",
+                    name = cleanName,
+                    displayName = cleanDisplay,
+                    type = StreamType.EMBED,
+                    url = embedUrl,
+                    rawUrl = embedUrl,
+                    priority = 6,
+                    quality = "FHD",
+                    serverName = matchedGroupName,
+                    isAvailable = true
+                )
+            }
 
             val subtitles = mutableListOf<SubtitleTrack>()
             val subArrayMatch = Regex("""subtitles\s*:\s*(\[[\s\S]*?\])\s*,""").find(html)
@@ -1165,34 +1295,104 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
         }
     }
 
-    private suspend fun fetchNguonCEmbed(slug: String, episodeNumber: Int, episodeSlug: String?): String? = withContext(Dispatchers.IO) {
+    private suspend fun fetchNguonCEmbed(
+        slug: String,
+        title: String?,
+        episodeNumber: Int,
+        episodeSlug: String?,
+        alternateSlugs: List<String> = emptyList()
+    ): String? = withContext(Dispatchers.IO) {
         try {
-            val req = Request.Builder()
-                .url("https://phim.nguonc.com/api/film/$slug")
-                .header("User-Agent", DESKTOP_UA)
-                .build()
-            val body = networkModule.mediaOkHttpClient.newCall(req).execute().use { res ->
-                if (!res.isSuccessful) return@withContext null
-                res.body?.string() ?: return@withContext null
+            val slugsToTry = LinkedHashSet<String>()
+            slugsToTry.add(slug.trim().lowercase())
+            alternateSlugs.forEach { s -> if (s.isNotBlank()) slugsToTry.add(s.trim().lowercase()) }
+            if (!title.isNullOrBlank()) {
+                val titleSlug = normalizeAsciiSlug(title)
+                if (titleSlug.isNotBlank()) slugsToTry.add(titleSlug)
             }
-            val root = networkModule.json.parseToJsonElement(body).jsonObject
-            val movieObj = root["movie"]?.jsonObject ?: return@withContext null
-            val episodesArray = movieObj["episodes"]?.jsonArray ?: return@withContext null
 
-            for (serverElem in episodesArray) {
-                val serverObj = serverElem.jsonObject
-                val itemsArray = serverObj["items"]?.jsonArray ?: continue
-                for (itemElem in itemsArray) {
-                    val itemObj = itemElem.jsonObject
-                    val name = itemObj["name"]?.jsonPrimitive?.contentOrNull ?: ""
-                    val itemSlug = itemObj["slug"]?.jsonPrimitive?.contentOrNull ?: ""
-                    val embed = itemObj["embed"]?.jsonPrimitive?.contentOrNull ?: ""
+            fun parseNguoncMovieEmbed(body: String): String? {
+                val root = networkModule.json.parseToJsonElement(body).jsonObject
+                val movieObj = root["movie"]?.jsonObject ?: return null
+                val episodesArray = movieObj["episodes"]?.jsonArray ?: return null
 
-                    val matchesEp = name == episodeNumber.toString() ||
-                        (episodeSlug != null && itemSlug == episodeSlug) ||
-                        itemSlug == "tap-$episodeNumber"
-                    if (matchesEp && embed.isNotBlank()) {
-                        return@withContext embed
+                for (serverElem in episodesArray) {
+                    val serverObj = serverElem.jsonObject
+                    val itemsArray = serverObj["items"]?.jsonArray ?: continue
+                    for (itemElem in itemsArray) {
+                        val itemObj = itemElem.jsonObject
+                        val name = itemObj["name"]?.jsonPrimitive?.contentOrNull ?: ""
+                        val itemSlug = itemObj["slug"]?.jsonPrimitive?.contentOrNull ?: ""
+                        val embed = itemObj["embed"]?.jsonPrimitive?.contentOrNull ?: ""
+                        val digits = name.filter { it.isDigit() }.toIntOrNull()
+                            ?: itemSlug.filter { it.isDigit() }.toIntOrNull()
+
+                        val matchesEp = digits == episodeNumber ||
+                            name == episodeNumber.toString() ||
+                            (episodeSlug != null && itemSlug.equals(episodeSlug, ignoreCase = true)) ||
+                            itemSlug.equals("tap-$episodeNumber", ignoreCase = true) ||
+                            itemSlug.equals("tap-${episodeNumber.toString().padStart(2, '0')}", ignoreCase = true) ||
+                            ((name.contains("full", ignoreCase = true) || itemsArray.size == 1) && episodeNumber == 1)
+                        if (matchesEp && embed.isNotBlank()) {
+                            return embed
+                        }
+                    }
+                }
+                return null
+            }
+
+            for (candSlug in slugsToTry) {
+                val req = Request.Builder()
+                    .url("https://phim.nguonc.com/api/film/$candSlug")
+                    .header("User-Agent", DESKTOP_UA)
+                    .build()
+                val body = try {
+                    networkModule.mediaOkHttpClient.newCall(req).execute().use { res ->
+                        if (res.isSuccessful) res.body?.string() else null
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+                if (!body.isNullOrBlank()) {
+                    parseNguoncMovieEmbed(body)?.let { return@withContext it }
+                }
+            }
+
+            // Search NguonC by title if none of the slugs matched directly
+            if (!title.isNullOrBlank()) {
+                val searchReq = Request.Builder()
+                    .url("https://phim.nguonc.com/api/films/search?keyword=${URLEncoder.encode(title.trim(), "UTF-8")}")
+                    .header("User-Agent", DESKTOP_UA)
+                    .build()
+                val searchBody = try {
+                    networkModule.mediaOkHttpClient.newCall(searchReq).execute().use { res ->
+                        if (res.isSuccessful) res.body?.string() else null
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+                if (!searchBody.isNullOrBlank()) {
+                    val sRoot = networkModule.json.parseToJsonElement(searchBody).jsonObject
+                    val items = sRoot["items"]?.jsonArray
+                    val normTitle = normalizeAsciiSlug(title)
+                    val matchedSlug = items?.firstOrNull { el ->
+                        val o = el.jsonObject
+                        val n = o["name"]?.jsonPrimitive?.contentOrNull ?: ""
+                        val sl = o["slug"]?.jsonPrimitive?.contentOrNull ?: ""
+                        normalizeAsciiSlug(n) == normTitle || normalizeAsciiSlug(sl) == normTitle
+                    }?.jsonObject?.get("slug")?.jsonPrimitive?.contentOrNull
+
+                    if (!matchedSlug.isNullOrBlank() && matchedSlug.lowercase() !in slugsToTry) {
+                        val dReq = Request.Builder()
+                            .url("https://phim.nguonc.com/api/film/$matchedSlug")
+                            .header("User-Agent", DESKTOP_UA)
+                            .build()
+                        val dBody = networkModule.mediaOkHttpClient.newCall(dReq).execute().use { res ->
+                            if (res.isSuccessful) res.body?.string() else null
+                        }
+                        if (!dBody.isNullOrBlank()) {
+                            parseNguoncMovieEmbed(dBody)?.let { return@withContext it }
+                        }
                     }
                 }
             }

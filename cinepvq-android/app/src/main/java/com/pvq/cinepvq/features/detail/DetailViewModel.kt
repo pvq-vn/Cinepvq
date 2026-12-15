@@ -116,7 +116,8 @@ class DetailViewModel(
                     serverName = server.serverName,
                     episodeSlug = targetEp.slug,
                     fallbackM3u8 = m3u8,
-                    fallbackEmbed = targetEp.embed
+                    fallbackEmbed = targetEp.embed,
+                    alternateSlugs = detail.alternateSlugs
                 )
             } catch (_: Exception) {}
         }

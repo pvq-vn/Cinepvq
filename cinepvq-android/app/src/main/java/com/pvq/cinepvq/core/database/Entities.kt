@@ -46,6 +46,8 @@ data class MovieCacheEntity(
     val year: String? = null,
     val quality: String? = null,
     val time: String? = null,
+    val actor: String = "",
+    val director: String = "",
     val episodesJson: String = "",
     val cachedAt: Long = System.currentTimeMillis()
 )

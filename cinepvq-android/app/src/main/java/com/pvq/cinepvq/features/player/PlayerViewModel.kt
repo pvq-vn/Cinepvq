@@ -56,6 +56,14 @@ class PlayerViewModel(
         playbackManager.switchStream(source)
     }
 
+    fun retryCurrentStream() {
+        playbackManager.retryCurrentStream()
+    }
+
+    fun getNextAlternativeSource(): StreamSource? = playbackManager.getNextAlternativeSource()
+
+    fun switchToNextHealthySource(): Boolean = playbackManager.switchToNextHealthySource()
+
     fun recordProgress(forEpisodeSlug: String, currentMs: Long, durationMs: Long) {
         playbackManager.recordProgress(forEpisodeSlug, currentMs, durationMs)
     }

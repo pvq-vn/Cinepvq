@@ -24,7 +24,12 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -90,6 +95,10 @@ fun SearchScreen(
     val focusManager = LocalFocusManager.current
     val query by viewModel.query.collectAsStateWithLifecycle()
     val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
+    val actorMatchInfo by viewModel.actorMatchInfo.collectAsStateWithLifecycle()
+    val actorMovies by viewModel.actorMovies.collectAsStateWithLifecycle()
+    val isSearchingActor by viewModel.isSearchingActor.collectAsStateWithLifecycle()
+    val searchScope by viewModel.searchScope.collectAsStateWithLifecycle()
     val isSearching by viewModel.isSearching.collectAsStateWithLifecycle()
     val isLoadingMore by viewModel.isLoadingMore.collectAsStateWithLifecycle()
     val canLoadMore by viewModel.canLoadMore.collectAsStateWithLifecycle()
@@ -108,8 +117,8 @@ fun SearchScreen(
         }
     }
 
-    // Always scroll cleanly to the top when sort order (e.g. A-Z, Year) or filters/query change!
-    androidx.compose.runtime.LaunchedEffect(activeSort, activeCategory, activeGenre, activeCountry, query) {
+    // Always scroll cleanly to the top when sort order (e.g. A-Z, Year), scope, or filters/query change!
+    androidx.compose.runtime.LaunchedEffect(activeSort, activeCategory, activeGenre, activeCountry, query, searchScope) {
         gridState.scrollToItem(0)
         onBarsVisibilityChanged?.invoke(true)
     }
@@ -356,15 +365,84 @@ fun SearchScreen(
             }
         }
 
+        // Subtle Actor Search Loading Pill (non-blocking while title results already appear)
+        if (query.trim().length >= 2 && isSearchingActor && searchResults.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(13.dp),
+                    color = CinepvqPrimaryLight,
+                    strokeWidth = 1.8.dp
+                )
+                Text(
+                    text = "Đang tìm thêm phim theo diễn viên...",
+                    color = CinepvqTextMuted,
+                    fontSize = 11.5.sp
+                )
+            }
+        }
+
+        // Scope Toggle Chips when BOTH Movie-Title matches and Actor matches are available
+        val hasActorResults = query.isNotBlank() && actorMovies.isNotEmpty()
+        val actorSlugsSet = remember(actorMovies) { actorMovies.map { it.slug }.toSet() }
+        val nonDuplicateTitleResults = remember(searchResults, actorSlugsSet, hasActorResults) {
+            if (!hasActorResults) searchResults
+            else searchResults.filter { it.slug !in actorSlugsSet }
+        }
+
+        if (hasActorResults && nonDuplicateTitleResults.isNotEmpty()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(bottom = 8.dp)
+            ) {
+                item {
+                    SearchScopeChip(
+                        label = "Tất cả (${actorMovies.size + nonDuplicateTitleResults.size})",
+                        selected = searchScope == SearchResultScope.ALL,
+                        onClick = { viewModel.onScopeSelected(SearchResultScope.ALL) }
+                    )
+                }
+                item {
+                    SearchScopeChip(
+                        label = "Diễn viên (${actorMovies.size})",
+                        selected = searchScope == SearchResultScope.ACTOR,
+                        onClick = { viewModel.onScopeSelected(SearchResultScope.ACTOR) }
+                    )
+                }
+                item {
+                    SearchScopeChip(
+                        label = "Tên phim (${searchResults.size})",
+                        selected = searchScope == SearchResultScope.MOVIES,
+                        onClick = { viewModel.onScopeSelected(SearchResultScope.MOVIES) }
+                    )
+                }
+            }
+        }
+
         // Results Grid
         Box(modifier = Modifier.fillMaxSize()) {
+            val showActorSection = hasActorResults && (searchScope == SearchResultScope.ALL || searchScope == SearchResultScope.ACTOR)
+            val titleSectionItems = when {
+                searchScope == SearchResultScope.ACTOR -> emptyList()
+                searchScope == SearchResultScope.MOVIES -> searchResults
+                hasActorResults -> nonDuplicateTitleResults
+                else -> searchResults
+            }
+            val anyResults = (showActorSection && actorMovies.isNotEmpty()) || titleSectionItems.isNotEmpty()
+
             when {
-                isSearching -> {
+                isSearching || (!anyResults && isSearchingActor && query.isNotBlank()) -> {
                     LoadingView()
                 }
-                searchResults.isEmpty() -> {
+                !anyResults -> {
                     EmptyView(
-                        message = if (query.isNotBlank()) "Không tìm thấy phim phù hợp với '$query'"
+                        message = if (query.isNotBlank()) "Không tìm thấy phim hoặc diễn viên phù hợp với '$query'"
                         else "Chưa có phim trong danh mục này"
                     )
                 }
@@ -377,16 +455,68 @@ fun SearchScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        // Include activeSort in item key so Compose does NOT anchor-follow a reordered slug to mid-page!
-                        items(searchResults, key = { "${activeSort}_${it.slug}" }) { movie ->
-                            MovieCard(
-                                movie = movie,
-                                onClick = { onMovieClick(movie.slug) }
-                            )
+                        // 1. Actor Filmography Section (shown prominently when searching an actor name)
+                        if (showActorSection && actorMovies.isNotEmpty()) {
+                            item(
+                                key = "actor_header_${actorMatchInfo?.name ?: query}",
+                                span = { GridItemSpan(maxLineSpan) }
+                            ) {
+                                ActorSpotlightHeader(
+                                    actorName = actorMatchInfo?.name ?: query.trim(),
+                                    subtitle = actorMatchInfo?.subtitle.orEmpty(),
+                                    movieCount = actorMovies.size
+                                )
+                            }
+
+                            items(actorMovies, key = { "actor_${activeSort}_${it.slug}" }) { movie ->
+                                MovieCard(
+                                    movie = movie,
+                                    onClick = { onMovieClick(movie.slug) }
+                                )
+                            }
                         }
 
-                        if (isLoadingMore) {
-                            item(span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) {
+                        // 2. Movie Title Matches Section
+                        if (titleSectionItems.isNotEmpty()) {
+                            if (showActorSection && actorMovies.isNotEmpty()) {
+                                item(
+                                    key = "title_section_header",
+                                    span = { GridItemSpan(maxLineSpan) }
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 8.dp, bottom = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Movie,
+                                            contentDescription = null,
+                                            tint = CinepvqTextSecondary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = "Phim khớp tên tìm kiếm (${titleSectionItems.size})",
+                                            color = CinepvqTextPrimary,
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Include activeSort & scope in item key so Compose does NOT anchor-follow a reordered slug to mid-page!
+                            items(titleSectionItems, key = { "${searchScope}_${activeSort}_${it.slug}" }) { movie ->
+                                MovieCard(
+                                    movie = movie,
+                                    onClick = { onMovieClick(movie.slug) }
+                                )
+                            }
+                        }
+
+                        if (isLoadingMore && searchScope != SearchResultScope.ACTOR) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -400,8 +530,8 @@ fun SearchScreen(
                                     )
                                 }
                             }
-                        } else if (!canLoadMore && searchResults.size >= 12) {
-                            item(span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) {
+                        } else if (!canLoadMore && (titleSectionItems.size + actorMovies.size) >= 12) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -419,6 +549,99 @@ fun SearchScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SearchScopeChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = {
+            Text(
+                text = label,
+                fontSize = 12.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+            )
+        },
+        colors = FilterChipDefaults.filterChipColors(
+            containerColor = CinepvqSurface,
+            labelColor = CinepvqTextSecondary,
+            selectedContainerColor = CinepvqPrimary.copy(alpha = 0.18f),
+            selectedLabelColor = CinepvqPrimaryLight
+        ),
+        border = FilterChipDefaults.filterChipBorder(
+            enabled = true,
+            selected = selected,
+            borderColor = if (selected) CinepvqPrimary else CinepvqBorderSubtle
+        ),
+        shape = RoundedCornerShape(10.dp)
+    )
+}
+
+@Composable
+private fun ActorSpotlightHeader(
+    actorName: String,
+    subtitle: String,
+    movieCount: Int
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(CinepvqPrimary.copy(alpha = 0.10f), RoundedCornerShape(12.dp))
+            .border(1.dp, CinepvqPrimary.copy(alpha = 0.30f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .background(CinepvqPrimary.copy(alpha = 0.22f), CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.Person,
+                contentDescription = null,
+                tint = CinepvqPrimaryLight,
+                modifier = Modifier.size(19.dp)
+            )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "Phim của $actorName",
+                color = CinepvqTextPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (subtitle.isNotBlank()) {
+                Text(
+                    text = subtitle,
+                    color = CinepvqTextSecondary,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .background(CinepvqPrimary, RoundedCornerShape(8.dp))
+                .padding(horizontal = 8.dp, vertical = 3.dp)
+        ) {
+            Text(
+                text = "$movieCount phim",
+                color = Color.White,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold
+            )
         }
     }
 }

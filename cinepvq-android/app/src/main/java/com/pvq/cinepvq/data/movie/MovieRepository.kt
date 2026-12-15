@@ -10,6 +10,10 @@ import com.pvq.cinepvq.domain.model.EpisodeItem
 import com.pvq.cinepvq.domain.model.EpisodeServer
 import com.pvq.cinepvq.domain.model.Movie
 import com.pvq.cinepvq.domain.model.MovieDetail
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
@@ -22,9 +26,42 @@ class MovieRepository(
 ) {
     private val json: Json = networkModule.json
     private val detailMemoryCache = ConcurrentHashMap<String, Pair<MovieDetail, Long>>()
+    private val slugAliasRegistry = ConcurrentHashMap<String, Set<String>>()
+
+    private val actorSearchEngine: ActorSearchEngine by lazy {
+        ActorSearchEngine(
+            networkModule = networkModule,
+            database = database,
+            catalogSearcher = { titleQuery ->
+                searchMoviesRawForActorMatch(titleQuery)
+            }
+        )
+    }
 
     companion object {
         private const val DETAIL_MEM_CACHE_TTL_MS = 10 * 60 * 1000L
+    }
+
+    private fun registerAliases(movies: List<Movie>) {
+        for (movie in movies) {
+            if (movie.alternateSlugs.isEmpty()) continue
+            val group = (listOf(movie.slug) + movie.alternateSlugs)
+                .map { it.trim().lowercase() }
+                .filter { it.isNotBlank() }
+                .toSet()
+            if (group.size < 2) continue
+            for (s in group) {
+                val mergedGroup = (slugAliasRegistry[s].orEmpty() + group)
+                slugAliasRegistry[s] = mergedGroup
+                // Invalidate single-slug cache so next detail load picks up newly merged alternate slugs
+                detailMemoryCache.remove(s)
+            }
+        }
+    }
+
+    fun getAlternateSlugsFor(slug: String): List<String> {
+        val key = slug.trim().lowercase()
+        return slugAliasRegistry[key].orEmpty().filter { it != key }
     }
 
     suspend fun getLatestMovies(page: Int = 1): Result<List<Movie>> = runCatching {
@@ -32,7 +69,11 @@ class MovieRepository(
             try {
                 val unifiedRes = networkModule.cinepvqApi.getUnifiedLatestMovies(page)
                 if (unifiedRes.isSuccessful && unifiedRes.body()?.items?.isNotEmpty() == true) {
-                    return@runCatching unifiedRes.body()!!.items.map { it.toDomainMovie() }
+                    val merged = MovieSearchMerger.mergeMovies(
+                        unifiedRes.body()!!.items.map { it.toDomainMovie() }
+                    )
+                    registerAliases(merged)
+                    return@runCatching merged
                 }
             } catch (_: Exception) {
                 // Fall back seamlessly to KKPhim direct
@@ -42,7 +83,9 @@ class MovieRepository(
         if (!res.isSuccessful || res.body() == null) {
             throw Exception("Không thể tải danh sách phim mới")
         }
-        res.body()!!.items.map { it.toDomainMovie() }
+        val merged = MovieSearchMerger.mergeMovies(res.body()!!.items.map { it.toDomainMovie() })
+        registerAliases(merged)
+        merged
     }
 
     suspend fun getMoviesByCategory(category: String, page: Int = 1): Result<List<Movie>> = runCatching {
@@ -89,7 +132,10 @@ class MovieRepository(
         try {
             val unifiedRes = networkModule.cinepvqApi.searchUnifiedCatalog(trimmed, page)
             if (unifiedRes.isSuccessful && unifiedRes.body() != null) {
-                return@runCatching unifiedRes.body()!!.items.map { it.toDomainMovie() }
+                val rawItems = unifiedRes.body()!!.items.map { it.toDomainMovie() }
+                val merged = MovieSearchMerger.mergeMovies(rawItems)
+                registerAliases(merged)
+                return@runCatching merged
             }
         } catch (_: Exception) {
             // Fall through to direct KKPhim API if backend is unreachable
@@ -101,24 +147,51 @@ class MovieRepository(
             return@runCatching emptyList()
         }
         val cdn = res.body()!!.data!!.APP_DOMAIN_CDN_IMAGE ?: "https://phimimg.com"
-        res.body()!!.data!!.items.map { it.toDomainMovie(cdn) }
+        val merged = MovieSearchMerger.mergeMovies(res.body()!!.data!!.items.map { it.toDomainMovie(cdn) })
+        registerAliases(merged)
+        merged
     }
 
-    suspend fun getMovieDetail(slug: String): Result<MovieDetail> = runCatching {
-        val cacheKey = slug.trim().lowercase()
-        val memHit = detailMemoryCache[cacheKey]
-        if (memHit != null && memHit.second > System.currentTimeMillis()) {
-            return@runCatching memHit.first
-        }
+    private suspend fun searchMoviesRawForActorMatch(titleQuery: String): List<Movie> {
+        val trimmed = titleQuery.trim()
+        if (trimmed.length < 2) return emptyList()
+        try {
+            val kkRes = networkModule.kkphimApi.searchMovies(trimmed, 1)
+            if (kkRes.isSuccessful && kkRes.body()?.data?.items?.isNotEmpty() == true) {
+                val cdn = kkRes.body()!!.data!!.APP_DOMAIN_CDN_IMAGE ?: "https://phimimg.com"
+                val merged = MovieSearchMerger.mergeMovies(
+                    kkRes.body()!!.data!!.items.take(8).map { it.toDomainMovie(cdn) }
+                )
+                registerAliases(merged)
+                return merged
+            }
+        } catch (_: Exception) {}
+        try {
+            val unifiedRes = networkModule.cinepvqApi.searchUnifiedCatalog(trimmed, 1)
+            if (unifiedRes.isSuccessful && unifiedRes.body()?.items?.isNotEmpty() == true) {
+                val merged = MovieSearchMerger.mergeMovies(
+                    unifiedRes.body()!!.items.take(8).map { it.toDomainMovie() }
+                )
+                registerAliases(merged)
+                return merged
+            }
+        } catch (_: Exception) {}
+        return emptyList()
+    }
 
+    suspend fun searchMoviesByActor(query: String): Result<ActorSearchResult> = runCatching {
+        val res = actorSearchEngine.searchByActor(query)
+        registerAliases(res.movies)
+        res
+    }
+
+    private suspend fun fetchSingleMovieDetail(slug: String): Pair<MovieDetail, List<KKPhimEpisodeServer>>? {
         // 1. Fast primary check on KKPhim direct API
         try {
             val res = networkModule.kkphimApi.getMovieDetail(slug)
             if (res.isSuccessful && res.body()?.movie != null && res.body()!!.episodes.isNotEmpty()) {
                 val detail = res.body()!!.movie!!.toDomainDetail(res.body()!!.episodes)
-                detailMemoryCache[cacheKey] = detail to (System.currentTimeMillis() + DETAIL_MEM_CACHE_TTL_MS)
-                cacheMovieDetail(detail, res.body()!!.episodes)
-                return@runCatching detail
+                return detail to res.body()!!.episodes
             }
         } catch (_: Exception) {
             // Fall through to unified multi-dataset backend resolver
@@ -130,7 +203,6 @@ class MovieRepository(
             val uMovie = unifiedRes.body()?.movie
             if (unifiedRes.isSuccessful && uMovie != null && uMovie.name.isNotBlank()) {
                 val detail = uMovie.toDomainDetail()
-                detailMemoryCache[cacheKey] = detail to (System.currentTimeMillis() + DETAIL_MEM_CACHE_TTL_MS)
                 val rawEps = uMovie.episodes.map { srv ->
                     KKPhimEpisodeServer(
                         serverName = srv.serverName,
@@ -144,16 +216,86 @@ class MovieRepository(
                         }
                     )
                 }
-                cacheMovieDetail(detail, rawEps)
-                return@runCatching detail
+                return detail to rawEps
             }
         } catch (_: Exception) {
-            // Fall through to local Room cache
+            // Fall through
+        }
+        return null
+    }
+
+    suspend fun getMovieDetail(slug: String): Result<MovieDetail> = runCatching {
+        val cacheKey = slug.trim().lowercase()
+        val memHit = detailMemoryCache[cacheKey]
+        if (memHit != null && memHit.second > System.currentTimeMillis()) {
+            return@runCatching memHit.first
+        }
+
+        val altSlugs = getAlternateSlugsFor(slug)
+        val primaryPair = fetchSingleMovieDetail(slug)
+
+        if (primaryPair != null) {
+            val (primaryDetail, primaryRawEps) = primaryPair
+            val finalDetail = if (altSlugs.isNotEmpty()) {
+                val altDetails = coroutineScope {
+                    altSlugs.take(2).map { altSlug ->
+                        async {
+                            withTimeoutOrNull(3500L) { fetchSingleMovieDetail(altSlug)?.first }
+                        }
+                    }.awaitAll().filterNotNull()
+                }
+                if (altDetails.isNotEmpty()) {
+                    MovieSearchMerger.mergeMovieDetails(primaryDetail, altDetails)
+                } else {
+                    primaryDetail.copy(alternateSlugs = altSlugs)
+                }
+            } else {
+                val inferredTitleSlug = MovieSearchMerger.normalizeVietnamese(primaryDetail.name)
+                    .replace(' ', '-')
+                    .trim('-')
+                if (inferredTitleSlug.length >= 4 && !inferredTitleSlug.equals(primaryDetail.slug, ignoreCase = true)) {
+                    primaryDetail.copy(alternateSlugs = listOf(inferredTitleSlug))
+                } else {
+                    primaryDetail
+                }
+            }
+
+            detailMemoryCache[cacheKey] = finalDetail to (System.currentTimeMillis() + DETAIL_MEM_CACHE_TTL_MS)
+            val rawEpsToCache = if (finalDetail.episodes.isNotEmpty()) {
+                finalDetail.episodes.map { srv ->
+                    KKPhimEpisodeServer(
+                        serverName = srv.serverName,
+                        serverData = srv.items.map { ep ->
+                            com.pvq.cinepvq.core.network.model.KKPhimEpisodeItem(
+                                name = ep.name,
+                                slug = ep.slug,
+                                linkEmbed = ep.embed,
+                                linkM3u8 = ep.m3u8Url
+                            )
+                        }
+                    )
+                }
+            } else {
+                primaryRawEps
+            }
+            cacheMovieDetail(finalDetail, rawEpsToCache)
+            return@runCatching finalDetail
+        }
+
+        // Fallback to alternate slug if primary failed directly
+        for (altSlug in altSlugs) {
+            val altPair = fetchSingleMovieDetail(altSlug)
+            if (altPair != null) {
+                val merged = altPair.first.copy(alternateSlugs = (listOf(slug) + altSlugs).filter { !it.equals(altSlug, ignoreCase = true) })
+                detailMemoryCache[cacheKey] = merged to (System.currentTimeMillis() + DETAIL_MEM_CACHE_TTL_MS)
+                cacheMovieDetail(merged, altPair.second)
+                return@runCatching merged
+            }
         }
 
         val cached = database.movieCacheDao().getMovieBySlug(slug)
         if (cached != null) {
-            return@runCatching cached.toDomainDetail(json)
+            return@runCatching cached.toDomainDetail(json).copy(alternateSlugs = altSlugs)
         }
         throw Exception("Không tìm thấy thông tin phim")
     }
@@ -172,6 +314,8 @@ class MovieRepository(
                     year = detail.year,
                     quality = detail.quality,
                     time = detail.time,
+                    actor = detail.actor,
+                    director = detail.director,
                     episodesJson = episodesJson
                 )
             )
@@ -280,8 +424,8 @@ class MovieRepository(
             quality = quality ?: "FHD",
             lang = "Vietsub",
             time = time ?: "",
-            director = "",
-            actor = "",
+            director = director,
+            actor = actor,
             categories = emptyList(),
             countries = emptyList(),
             episodes = episodeServers
