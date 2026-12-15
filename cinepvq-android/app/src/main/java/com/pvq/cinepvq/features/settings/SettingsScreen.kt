@@ -48,7 +48,7 @@ fun SettingsScreen(
         "auto" to "Tự động (Ưu tiên nguồn nhanh nhất)",
         "k20" to "K20 Direct HLS",
         "vsmov" to "VSMOV (Native HLS • Phụ đề)",
-        "phimhdcss" to "PhimHDCSS (FHDC Siêu nhanh)",
+        "phimhdcss" to "PhimHDCSS (Direct HLS)",
         "chophim" to "ChoPhim (Direct HLS)",
         "kkphim" to "KKphim1 (Đã cắt quảng cáo)",
         "nguonc" to "NguonC (StreamC)"

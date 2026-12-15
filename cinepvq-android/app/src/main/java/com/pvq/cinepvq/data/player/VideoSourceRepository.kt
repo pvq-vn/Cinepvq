@@ -62,12 +62,18 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
             }
 
             val baseName = when {
-                sid.contains("k20") || rName.contains("k20") || rDisp.contains("k20") || u.contains("k20") -> "K20"
-                sid.contains("vsmov") || rName.contains("vsmov") || rDisp.contains("vsmov") || u.contains("vsmov") || u.contains("streamvsmov") -> "VSMOV"
-                sid.contains("phimhdcss") || rName.contains("phimhdcss") || rDisp.contains("phimhdcss") || u.contains("phimhdc") -> "PhimHDCSS"
-                sid.contains("chophim") || rName.contains("chophim") || rDisp.contains("chophim") || u.contains("chophim") -> "ChoPhim"
-                sid.contains("nguonc") || rName.contains("nguonc") || rDisp.contains("nguonc") || rName.contains("streamc") || rDisp.contains("streamc") || u.contains("nguonc") || u.contains("streamc") -> "NguonC"
-                sid.contains("kkphim") || rName.contains("kkphim") || rDisp.contains("kkphim") || u.contains("kkphim") || u.contains("phimapi") || u.contains("phim1280") -> "KKphim1"
+                sid.contains("k20") || rName.contains("k20") || rDisp.contains("k20") -> "K20"
+                sid.contains("vsmov") || rName.contains("vsmov") || rDisp.contains("vsmov") -> "VSMOV"
+                sid.contains("phimhdcss") || rName.contains("phimhdcss") || rDisp.contains("phimhdcss") -> "PhimHDCSS"
+                sid.contains("chophim") || rName.contains("chophim") || rDisp.contains("chophim") -> "ChoPhim"
+                sid.contains("nguonc") || rName.contains("nguonc") || rDisp.contains("nguonc") || rName.contains("streamc") || rDisp.contains("streamc") -> "NguonC"
+                sid.contains("kkphim") || rName.contains("kkphim") || rDisp.contains("kkphim") -> "KKphim1"
+                u.contains("k20") -> "K20"
+                u.contains("vsmov") || u.contains("streamvsmov") -> "VSMOV"
+                u.contains("phimhdc") -> "PhimHDCSS"
+                u.contains("chophim") -> "ChoPhim"
+                u.contains("nguonc") || u.contains("streamc") -> "NguonC"
+                u.contains("kkphim") || u.contains("phimapi") || u.contains("phim1280") -> "KKphim1"
                 else -> {
                     val cleaned = rawDisplayName
                         .replace("Server Dự Phòng", "", ignoreCase = true)
@@ -92,7 +98,12 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
             val finalDisplay = when (baseName) {
                 "K20" -> if (audioLabel != null) "K20 Direct ($audioLabel)" else "K20 Direct"
                 "VSMOV" -> if (audioLabel != null) "VSMOV Native ($audioLabel)" else "VSMOV Native"
-                "PhimHDCSS" -> "PhimHDCSS (FHDC)"
+                "PhimHDCSS" -> when {
+                    rDisp.contains("embed", ignoreCase = true) || sName.contains("embed", ignoreCase = true) -> "PhimHDCSS (Embed)"
+                    rDisp.contains("fhd", ignoreCase = true) || sName.contains("vsm", ignoreCase = true) -> "PhimHDCSS (FHD)"
+                    rDisp.contains("hd", ignoreCase = true) || sName.contains("hd", ignoreCase = true) -> "PhimHDCSS (HD)"
+                    else -> "PhimHDCSS"
+                }
                 "ChoPhim" -> if (audioLabel != null) "ChoPhim ($audioLabel)" else "ChoPhim"
                 "NguonC" -> if (audioLabel != null) "NguonC ($audioLabel)" else "NguonC"
                 "KKphim1" -> {
@@ -111,17 +122,51 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
             return Pair(baseName, finalDisplay)
         }
 
+        fun isPhimHdcssWatchPageUrl(url: String?): Boolean {
+            if (url.isNullOrBlank()) return false
+            return Regex(
+                """^https?://(?:www\.)?phimhdcss\.com/[a-z0-9-]+/(?:tap-[^"'\s?#]+|full[^"'\s?#]*)""",
+                RegexOption.IGNORE_CASE
+            ).containsMatchIn(url.trim())
+        }
+
+        fun isFullWebpageUrl(url: String?): Boolean {
+            if (url.isNullOrBlank()) return true
+            val lower = url.trim().lowercase()
+            if (!lower.startsWith("http://") && !lower.startsWith("https://")) return true
+            if (lower.contains("phimhdcss.com/")) return true
+            if (lower.contains("chophim.wtf/")) return true
+            if (lower.contains("vsmov.com/phim/")) return true
+            if (Regex("""^https?://(?:www\.)?phimhdc\.com/?(?:\?.*)?$""", RegexOption.IGNORE_CASE).matches(lower)) {
+                return true
+            }
+            return false
+        }
+
         fun extractDirectM3u8(url: String?): String? {
             if (url.isNullOrBlank()) return null
-            if (url.contains(".m3u8") && !url.contains("/player/")) return url.trim()
-            if (url.contains("url=")) {
-                val extracted = url.substringAfter("url=").substringBefore("&")
-                val decoded = try {
-                    URLDecoder.decode(extracted, "UTF-8")
-                } catch (_: Exception) {
-                    extracted
+            val trimmed = url.trim()
+            val pathBeforeQuery = trimmed.substringBefore("?").lowercase()
+            if (pathBeforeQuery.contains(".m3u8") &&
+                !pathBeforeQuery.contains("/player") &&
+                !pathBeforeQuery.contains("/embed")
+            ) {
+                return trimmed
+            }
+            for (paramKey in listOf("url=", "link=")) {
+                if (trimmed.contains(paramKey, ignoreCase = true)) {
+                    val idx = trimmed.indexOf(paramKey, ignoreCase = true)
+                    val extracted = trimmed.substring(idx + paramKey.length).substringBefore("&")
+                    val decoded = try {
+                        URLDecoder.decode(extracted, "UTF-8")
+                    } catch (_: Exception) {
+                        extracted
+                    }.trim()
+                    val decPath = decoded.substringBefore("?").lowercase()
+                    if (decPath.contains(".m3u8") && !decPath.contains("/player") && !decPath.contains("/embed")) {
+                        return decoded
+                    }
                 }
-                if (decoded.contains(".m3u8")) return decoded.trim()
             }
             return null
         }
@@ -211,9 +256,11 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
         }
 
         val cleanM3u8 = extractDirectM3u8(fallbackM3u8) ?: extractDirectM3u8(fallbackEmbed)
+        val directPhimHdcssWatchUrl = fallbackEmbed?.takeIf { isPhimHdcssWatchPageUrl(it) }
         val initialNguoncEmbed = if (fallbackEmbed?.contains("nguonc") == true || fallbackEmbed?.contains("streamc") == true) {
             fallbackEmbed
         } else null
+        val backendHintEmbed = initialNguoncEmbed ?: directPhimHdcssWatchUrl
 
         val streamList = mutableListOf<StreamSource>()
 
@@ -229,7 +276,7 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
                 serverName = serverName,
                 episodeSlug = episodeSlug,
                 knownHlsUrl = cleanM3u8,
-                nguoncEmbedUrl = initialNguoncEmbed
+                nguoncEmbedUrl = backendHintEmbed
             )
         } ?: emptyList()
 
@@ -238,7 +285,7 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
         // 2. On-device fallback extractors: ONLY run for sources NOT already provided by backend
         //    (cuts mobile background HTTP traffic by ~85% while keeping full offline/direct resilience!)
         val needVsmov = streamList.none { it.name == "VSMOV" && it.type == StreamType.HLS_DIRECT }
-        val needPhimHdcss = streamList.none { it.name == "PhimHDCSS" }
+        val needPhimHdcss = streamList.none { it.name == "PhimHDCSS" && it.type == StreamType.HLS_DIRECT }
         val needChoPhim = streamList.none { it.name == "ChoPhim" }
         val needNguonc = streamList.none { it.name == "NguonC" }
 
@@ -249,7 +296,7 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
             async { withTimeoutOrNull(4000L) { fetchChoPhimDirectHls(slug, title, episode, episodeSlug, serverName, cleanM3u8) } }
         } else null
         val phimHdcssDeferred = if (needPhimHdcss) {
-            async { withTimeoutOrNull(4500L) { fetchPhimHdcssDirectHls(slug, title, episode, serverName) } }
+            async { withTimeoutOrNull(4500L) { fetchPhimHdcssDirectHls(slug, title, episode, serverName, directPhimHdcssWatchUrl) } }
         } else null
         val nguoncDeferred = if (needNguonc) {
             async {
@@ -267,7 +314,12 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
         }
 
         phimHdcssDeferred?.await()?.let { phimHdcssDirect ->
-            streamList.add(phimHdcssDirect)
+            if (phimHdcssDirect.type == StreamType.HLS_DIRECT) {
+                streamList.removeAll { it.name == "PhimHDCSS" && it.type == StreamType.EMBED }
+            }
+            if (streamList.none { it.name == "PhimHDCSS" && it.type == phimHdcssDirect.type }) {
+                streamList.add(phimHdcssDirect)
+            }
         }
 
         choPhimDeferred?.await()?.let { choPhimDirect ->
@@ -286,6 +338,7 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
         val effectiveNguoncEmbed = nguoncDeferred?.await()
         val hasNguonc = streamList.any { it.name == "NguonC" }
         if (!hasNguonc && !effectiveNguoncEmbed.isNullOrBlank() &&
+            !isFullWebpageUrl(effectiveNguoncEmbed) &&
             (effectiveNguoncEmbed.contains("streamc") || effectiveNguoncEmbed.contains("nguonc"))
         ) {
             val (cleanName, cleanDisplay) = cleanSourceName("nguonc", "NguonC", "NguonC", serverName, effectiveNguoncEmbed)
@@ -305,10 +358,12 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
             )
         }
 
-        // 7. KKPhim embed backup ONLY if NO direct HLS stream exists at all
+        // 7. Embed backup ONLY if NO direct HLS stream exists at all (NEVER render full movie website pages!)
         val hasAnyDirect = streamList.any { it.type == StreamType.HLS_DIRECT }
         val alreadyHasEmbedUrl = streamList.any { it.url == fallbackEmbed }
-        if (!hasAnyDirect && !alreadyHasEmbedUrl && !fallbackEmbed.isNullOrBlank() && fallbackEmbed != cleanM3u8) {
+        if (!hasAnyDirect && !alreadyHasEmbedUrl && !fallbackEmbed.isNullOrBlank() &&
+            fallbackEmbed != cleanM3u8 && !isFullWebpageUrl(fallbackEmbed)
+        ) {
             val serverKey = serverName?.replace(" ", "_") ?: "default"
             val fallbackSourceId = "kkphim_embed_$serverKey"
             val (cleanName, cleanDisplay) = cleanSourceName(fallbackSourceId, "KKphim1", "KKphim1 (Embed)", serverName, fallbackEmbed)
@@ -410,6 +465,17 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
                         // Resolve relative web proxy URLs; prefer rawUrl for direct zero-hop ExoPlayer playback!
                         val resolvedProxyUrl = if (s.url.startsWith("/")) "$baseOrigin${s.url}" else s.url
                         val effectiveRawUrl = s.rawUrl?.takeIf { it.startsWith("http") }
+                        val finalUrl = effectiveRawUrl ?: resolvedProxyUrl
+
+                        // Never load full website pages (e.g. phimhdcss.com watch page) into WebView,
+                        // and skip unsigned tiktok.phimhdc.com/embed/ URLs which return HTTP 403.
+                        if (streamType == StreamType.EMBED && isFullWebpageUrl(finalUrl)) {
+                            return@forEach
+                        }
+                        if (finalUrl.contains("tiktok.phimhdc.com/embed/", ignoreCase = true) && !finalUrl.contains("et=")) {
+                            return@forEach
+                        }
+
                         val resolvedSubtitles = s.subtitles.orEmpty().mapNotNull { sub ->
                             val subRaw = sub.rawUrl?.takeIf { it.startsWith("http") }
                             val subUrl = if (sub.url.startsWith("/")) "$baseOrigin${sub.url}" else sub.url
@@ -836,7 +902,8 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
         slug: String,
         title: String?,
         episodeNumber: Int,
-        serverName: String?
+        serverName: String?,
+        directWatchUrl: String? = null
     ): StreamSource? = withContext(Dispatchers.IO) {
         try {
             val reqServer = serverName?.lowercase() ?: ""
@@ -844,78 +911,85 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
                 return@withContext null
             }
 
-            val detailCacheKey = slug.lowercase()
-            var detailUrl = phimHdcssDetailCache[detailCacheKey]?.takeIf {
-                it.second > System.currentTimeMillis()
-            }?.first
+            var refererUrl = "https://phimhdcss.com/"
+            val matchedEpUrl: String? = if (!directWatchUrl.isNullOrBlank() && isPhimHdcssWatchPageUrl(directWatchUrl)) {
+                directWatchUrl.trim()
+            } else {
+                val detailCacheKey = slug.lowercase()
+                var detailUrl = phimHdcssDetailCache[detailCacheKey]?.takeIf {
+                    it.second > System.currentTimeMillis()
+                }?.first
 
-            if (detailUrl == null) {
-                val query = (title?.takeIf { it.isNotBlank() } ?: slug.replace("-", " ")).trim()
-                val searchUrl = "https://phimhdcss.com/?search=${URLEncoder.encode(query, "UTF-8")}"
-                val searchHtml = networkModule.mediaOkHttpClient.newCall(
-                    Request.Builder().url(searchUrl).header("User-Agent", DESKTOP_UA).build()
-                ).execute().use { res ->
-                    if (!res.isSuccessful) return@withContext null
-                    res.body?.string() ?: return@withContext null
+                if (detailUrl == null) {
+                    val query = (title?.takeIf { it.isNotBlank() } ?: slug.replace("-", " ")).trim()
+                    val searchUrl = "https://phimhdcss.com/?search=${URLEncoder.encode(query, "UTF-8")}"
+                    val searchHtml = networkModule.mediaOkHttpClient.newCall(
+                        Request.Builder().url(searchUrl).header("User-Agent", DESKTOP_UA).build()
+                    ).execute().use { res ->
+                        if (!res.isSuccessful) return@withContext null
+                        res.body?.string() ?: return@withContext null
+                    }
+
+                    val matches = Regex("""href="(https://phimhdcss\.com/([a-z0-9-]+)-(\d+))"""", RegexOption.IGNORE_CASE)
+                        .findAll(searchHtml)
+                        .map { it.groupValues[1] to it.groupValues[2].lowercase() }
+                        .distinctBy { it.first }
+                        .toList()
+
+                    val targetSlug = normalizeAsciiSlug(slug)
+                    val titleSlug = title?.let { normalizeAsciiSlug(it) } ?: ""
+
+                    detailUrl = (
+                        matches.firstOrNull { it.second == targetSlug }
+                            ?: matches.firstOrNull { titleSlug.isNotEmpty() && it.second == titleSlug }
+                            ?: matches.firstOrNull {
+                                it.second.startsWith(targetSlug) || targetSlug.startsWith(it.second) ||
+                                    (titleSlug.isNotEmpty() && (it.second.startsWith(titleSlug) || titleSlug.startsWith(it.second)))
+                            }
+                        )?.first ?: return@withContext null
+
+                    phimHdcssDetailCache[detailCacheKey] = detailUrl to (System.currentTimeMillis() + DETAIL_CACHE_TTL_MS)
                 }
 
-                val matches = Regex("""href="(https://phimhdcss\.com/([a-z0-9-]+)-(\d+))"""", RegexOption.IGNORE_CASE)
-                    .findAll(searchHtml)
-                    .map { it.groupValues[1] to it.groupValues[2].lowercase() }
-                    .distinctBy { it.first }
-                    .toList()
+                refererUrl = detailUrl
+                val epLinks = phimHdcssEpLinksCache[detailUrl]?.takeIf { it.second > System.currentTimeMillis() }?.first ?: run {
+                    val detailHtml = networkModule.mediaOkHttpClient.newCall(
+                        Request.Builder()
+                            .url(detailUrl)
+                            .header("User-Agent", DESKTOP_UA)
+                            .header("Referer", "https://phimhdcss.com/")
+                            .build()
+                    ).execute().use { res ->
+                        if (!res.isSuccessful) return@withContext null
+                        res.body?.string() ?: return@withContext null
+                    }
+                    val parsed = Regex("""href="(https://phimhdcss\.com/[a-z0-9-]+/(?:tap-[^"'\s]+|full[^"'\s]*))"""", RegexOption.IGNORE_CASE)
+                        .findAll(detailHtml)
+                        .map { it.groupValues[1] }
+                        .distinct()
+                        .toList()
+                    if (parsed.isNotEmpty()) {
+                        phimHdcssEpLinksCache[detailUrl] = parsed to (System.currentTimeMillis() + DETAIL_CACHE_TTL_MS)
+                    }
+                    parsed
+                }
+                if (epLinks.isEmpty()) return@withContext null
 
-                val targetSlug = normalizeAsciiSlug(slug)
-                val titleSlug = title?.let { normalizeAsciiSlug(it) } ?: ""
-
-                detailUrl = (
-                    matches.firstOrNull { it.second == targetSlug }
-                        ?: matches.firstOrNull { titleSlug.isNotEmpty() && it.second == titleSlug }
-                        ?: matches.firstOrNull {
-                            it.second.startsWith(targetSlug) || targetSlug.startsWith(it.second) ||
-                                (titleSlug.isNotEmpty() && (it.second.startsWith(titleSlug) || titleSlug.startsWith(it.second)))
-                        }
-                    )?.first ?: return@withContext null
-
-                phimHdcssDetailCache[detailCacheKey] = detailUrl to (System.currentTimeMillis() + DETAIL_CACHE_TTL_MS)
+                val epRe = Regex("""/tap-0*$episodeNumber-\d+$""", RegexOption.IGNORE_CASE)
+                epLinks.firstOrNull { epRe.containsMatchIn(it) }
+                    ?: if (episodeNumber == 1) {
+                        epLinks.firstOrNull { Regex("""/(?:full|tap-full|tap-0*1)(?:-\d+)?$""", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+                            ?: epLinks.firstOrNull()
+                    } else null
             }
 
-            val epLinks = phimHdcssEpLinksCache[detailUrl]?.takeIf { it.second > System.currentTimeMillis() }?.first ?: run {
-                val detailHtml = networkModule.mediaOkHttpClient.newCall(
-                    Request.Builder()
-                        .url(detailUrl)
-                        .header("User-Agent", DESKTOP_UA)
-                        .header("Referer", "https://phimhdcss.com/")
-                        .build()
-                ).execute().use { res ->
-                    if (!res.isSuccessful) return@withContext null
-                    res.body?.string() ?: return@withContext null
-                }
-                val parsed = Regex("""href="(https://phimhdcss\.com/[a-z0-9-]+/(?:tap-[^"'\s]+|full[^"'\s]*))"""", RegexOption.IGNORE_CASE)
-                    .findAll(detailHtml)
-                    .map { it.groupValues[1] }
-                    .distinct()
-                    .toList()
-                if (parsed.isNotEmpty()) {
-                    phimHdcssEpLinksCache[detailUrl] = parsed to (System.currentTimeMillis() + DETAIL_CACHE_TTL_MS)
-                }
-                parsed
-            }
-            if (epLinks.isEmpty()) return@withContext null
-
-            val epRe = Regex("""/tap-0*$episodeNumber-\d+$""", RegexOption.IGNORE_CASE)
-            val matchedEpUrl = epLinks.firstOrNull { epRe.containsMatchIn(it) }
-                ?: if (episodeNumber == 1) {
-                    epLinks.firstOrNull { Regex("""/(?:full|tap-0*1)(?:-\d+)?$""", RegexOption.IGNORE_CASE).containsMatchIn(it) }
-                        ?: epLinks.firstOrNull()
-                } else null
             if (matchedEpUrl == null) return@withContext null
 
             val watchHtml = networkModule.mediaOkHttpClient.newCall(
                 Request.Builder()
                     .url(matchedEpUrl)
                     .header("User-Agent", DESKTOP_UA)
-                    .header("Referer", detailUrl)
+                    .header("Referer", refererUrl)
                     .build()
             ).execute().use { res ->
                 if (!res.isSuccessful) return@withContext null
@@ -945,49 +1019,143 @@ class VideoSourceRepository(private val networkModule: NetworkModule) {
                 }
             }
 
-            // Priority 1: FHDC (`tiktok.phimhdc.com/embed/...`) -> played directly via SmartHlsDataSource!
-            val fhdc = decodedServers.firstOrNull { it.second.contains("phimhdc.com/embed/") }
-            if (fhdc != null) {
-                return@withContext StreamSource(
-                    sourceId = "phimhdcss",
-                    name = "PhimHDCSS",
-                    displayName = "PhimHDCSS (FHDC)",
-                    type = StreamType.HLS_DIRECT,
-                    url = fhdc.second,
-                    rawUrl = fhdc.second,
-                    priority = 2,
-                    quality = "FHD",
-                    serverName = "PhimHDCSS • FHDC",
-                    isAvailable = true,
-                    headers = mapOf("Referer" to "https://phimhdcss.com/"),
-                    stripPng = true,
-                    adFree = true
-                )
-            }
-
-            // Priority 2: HD direct m3u8
+            // Priority 1: HD direct .m3u8 (unwraps `phimhdc.com/player.php?link=...m3u8`)
             val hd = decodedServers.firstOrNull {
-                it.second.contains(".m3u8") && !it.second.contains("streamxemphimhd")
+                it.second.contains(".m3u8", ignoreCase = true) && !it.second.contains("streamxemphimhd", ignoreCase = true)
             }
             if (hd != null) {
-                var m3u8 = hd.second
-                if (m3u8.contains("link=")) {
-                    val inner = m3u8.substringAfter("link=").substringBefore("&")
-                    val dec = try { URLDecoder.decode(inner, "UTF-8") } catch (_: Exception) { inner }
-                    if (dec.contains(".m3u8")) m3u8 = dec
+                val m3u8 = extractDirectM3u8(hd.second)
+                if (!m3u8.isNullOrBlank()) {
+                    return@withContext StreamSource(
+                        sourceId = "phimhdcss",
+                        name = "PhimHDCSS",
+                        displayName = "PhimHDCSS (HD)",
+                        type = StreamType.HLS_DIRECT,
+                        url = m3u8,
+                        rawUrl = m3u8,
+                        priority = 2,
+                        quality = "FHD",
+                        serverName = "PhimHDCSS • HD",
+                        isAvailable = true,
+                        adFree = true
+                    )
                 }
+            }
+
+            // Priority 2: VSM server (`streamvsmov.com/video/<hash>`) -> extract direct HLS master.m3u8 + WebVTT
+            val vsm = decodedServers.firstOrNull {
+                it.second.contains("streamvsmov.com/video/", ignoreCase = true) ||
+                    it.second.contains("vsmov.com/video/", ignoreCase = true)
+            }
+            if (vsm != null) {
+                val embedUrl = vsm.second
+                val embedOrigin = try {
+                    val u = URI(embedUrl)
+                    "${u.scheme}://${u.host}"
+                } catch (_: Exception) {
+                    "https://v8.streamvsmov.com"
+                }
+                val hashFromUrl = Regex("""/video/([a-f0-9-]{8,})""", RegexOption.IGNORE_CASE)
+                    .find(embedUrl)?.groupValues?.getOrNull(1)
+                var masterUrl = ""
+                val subtitles = mutableListOf<SubtitleTrack>()
+
+                try {
+                    val vsmHtml = networkModule.mediaOkHttpClient.newCall(
+                        Request.Builder()
+                            .url(embedUrl)
+                            .header("User-Agent", DESKTOP_UA)
+                            .header("Referer", "https://phimhdcss.com/")
+                            .build()
+                    ).execute().use { res ->
+                        if (res.isSuccessful) res.body?.string() else null
+                    }
+                    if (!vsmHtml.isNullOrBlank()) {
+                        val enableSigned = Regex("""enableSignedUrl\s*:\s*true""", RegexOption.IGNORE_CASE).containsMatchIn(vsmHtml)
+                        if (enableSigned) {
+                            val rawSigned = Regex("""signedMasterUrl\s*:\s*["']([^"']+)["']""").find(vsmHtml)?.groupValues?.getOrNull(1)
+                            if (!rawSigned.isNullOrBlank()) {
+                                masterUrl = HlsAdAndPngProcessor.resolveUrlSafe(rawSigned, embedOrigin)
+                            }
+                        }
+                        if (masterUrl.isBlank()) {
+                            val baseM = Regex("""const\s+baseUrl\s*=\s*["']([^"']+)["']""").find(vsmHtml)
+                            val hashM = Regex("""const\s+videoHash\s*=\s*["']([^"']+)["']""").find(vsmHtml)
+                            val hash = hashM?.groupValues?.getOrNull(1) ?: hashFromUrl
+                            if (!hash.isNullOrBlank()) {
+                                val base = (baseM?.groupValues?.getOrNull(1) ?: embedOrigin).trimEnd('/')
+                                masterUrl = "$base/stream/$hash/master.m3u8"
+                            }
+                        }
+                        if (masterUrl.isBlank()) {
+                            masterUrl = Regex("""https?://[^"'\s<>]+\.m3u8[^"'\s<>]*""").find(vsmHtml)?.value ?: ""
+                        }
+                        val subArrayMatch = Regex("""subtitles\s*:\s*(\[[\s\S]*?\])\s*,""").find(vsmHtml)
+                        if (subArrayMatch != null) {
+                            try {
+                                val arr = networkModule.json.parseToJsonElement(subArrayMatch.groupValues[1]).jsonArray
+                                for (subEl in arr) {
+                                    val obj = subEl.jsonObject
+                                    val rawSubUrl = obj["url"]?.jsonPrimitive?.contentOrNull ?: continue
+                                    val code = obj["code"]?.jsonPrimitive?.contentOrNull ?: "vi"
+                                    val subName = obj["name"]?.jsonPrimitive?.contentOrNull ?: code
+                                    val absSub = HlsAdAndPngProcessor.resolveUrlSafe(rawSubUrl, embedOrigin)
+                                    val lang = if (code.lowercase().startsWith("vie") || code.lowercase() == "vi") "vi"
+                                    else code.lowercase().take(2)
+                                    val label = when (lang) {
+                                        "vi" -> "Tiếng Việt"
+                                        "en" -> "English"
+                                        "zh" -> "中文"
+                                        else -> subName
+                                    }
+                                    subtitles.add(SubtitleTrack(label = label, lang = lang, url = absSub, rawUrl = absSub))
+                                }
+                            } catch (_: Exception) {}
+                        }
+                    }
+                } catch (_: Exception) {}
+
+                if (masterUrl.isBlank() && !hashFromUrl.isNullOrBlank()) {
+                    masterUrl = "$embedOrigin/stream/$hashFromUrl/master.m3u8"
+                }
+                if (masterUrl.isNotBlank() && masterUrl.contains(".m3u8", ignoreCase = true)) {
+                    return@withContext StreamSource(
+                        sourceId = "phimhdcss",
+                        name = "PhimHDCSS",
+                        displayName = "PhimHDCSS (FHD)",
+                        type = StreamType.HLS_DIRECT,
+                        url = masterUrl,
+                        rawUrl = masterUrl,
+                        priority = 2,
+                        quality = "FHD",
+                        serverName = "PhimHDCSS • VSM",
+                        isAvailable = true,
+                        headers = mapOf("Referer" to embedUrl, "Origin" to embedOrigin),
+                        subtitles = subtitles,
+                        stripPng = true,
+                        adFree = true
+                    )
+                }
+            }
+
+            // Priority 3: Pure dedicated video player iframe (StreamC / AbyssPlayer) — NEVER the full phimhdcss.com webpage!
+            val pureEmbed = decodedServers.firstOrNull {
+                Regex("""embed\d*\.streamc\.xyz/embed\.php""", RegexOption.IGNORE_CASE).containsMatchIn(it.second)
+            } ?: decodedServers.firstOrNull {
+                Regex("""player\.abyssplayer\.com/""", RegexOption.IGNORE_CASE).containsMatchIn(it.second)
+            }
+            if (pureEmbed != null) {
                 return@withContext StreamSource(
                     sourceId = "phimhdcss",
                     name = "PhimHDCSS",
-                    displayName = "PhimHDCSS (HD)",
-                    type = StreamType.HLS_DIRECT,
-                    url = m3u8,
-                    rawUrl = m3u8,
+                    displayName = "PhimHDCSS (Embed)",
+                    type = StreamType.EMBED,
+                    url = pureEmbed.second,
+                    rawUrl = pureEmbed.second,
                     priority = 2,
                     quality = "FHD",
-                    serverName = "PhimHDCSS • HD",
-                    isAvailable = true,
-                    adFree = true
+                    serverName = "PhimHDCSS • Embed",
+                    isAvailable = true
                 )
             }
 

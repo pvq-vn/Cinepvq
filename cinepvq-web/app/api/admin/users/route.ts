@@ -38,13 +38,21 @@ export async function GET(request: NextRequest) {
         u.username,
         u.avatar_url,
         CASE WHEN LOWER(u.email) = '${SOLE_ADMIN_EMAIL}' THEN 'admin' ELSE 'user' END AS role,
-        u.status,
+        COALESCE(u.status, 'active') AS status,
         u.created_at,
         (SELECT COUNT(*) FROM public.watch_history wh WHERE wh.user_id = u.id) AS history_count,
         (SELECT COUNT(*) FROM public.favorites f WHERE f.user_id = u.id) AS favorites_count,
-        (SELECT COUNT(*) FROM public.watchlist w WHERE w.user_id = u.id) AS watchlist_count,
+        COALESCE(
+          CASE
+            WHEN jsonb_typeof(au.raw_user_meta_data->'watchlist') = 'array'
+            THEN jsonb_array_length(au.raw_user_meta_data->'watchlist')
+            ELSE 0
+          END,
+          0
+        ) AS watchlist_count,
         (SELECT COUNT(*) FROM public.comments c WHERE c.user_id = u.id) AS comments_count
       FROM public.users u
+      LEFT JOIN auth.users au ON au.id = u.id
       ${whereSql}
       ORDER BY CASE WHEN LOWER(u.email) = '${SOLE_ADMIN_EMAIL}' THEN 0 ELSE 1 END, u.created_at DESC
       LIMIT 100`,
@@ -92,6 +100,14 @@ export async function PATCH(request: NextRequest) {
       [userId]
     );
     const targetEmail = (userRes.rows[0]?.email || "").toLowerCase();
+
+    const allowedStatuses = new Set(["active", "suspended", "banned"]);
+    if (status !== undefined && status !== null && !allowedStatuses.has(String(status))) {
+      return NextResponse.json(
+        { status: false, message: "Trạng thái tài khoản không hợp lệ." },
+        { status: 400 }
+      );
+    }
 
     if (targetEmail === SOLE_ADMIN_EMAIL && status && status !== "active") {
       return NextResponse.json(

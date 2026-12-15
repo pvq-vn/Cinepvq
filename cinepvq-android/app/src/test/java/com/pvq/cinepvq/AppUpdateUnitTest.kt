@@ -29,7 +29,7 @@ class AppUpdateUnitTest {
         var nextResponse: Response<AppVersionDto>? = null
         var shouldThrowException: Boolean = false
 
-        override suspend fun getAppVersion(): Response<AppVersionDto> {
+        override suspend fun getAppVersion(timestamp: Long): Response<AppVersionDto> {
             if (shouldThrowException) {
                 throw java.io.IOException("Fake network connection timeout")
             }
@@ -285,5 +285,46 @@ class AppUpdateUnitTest {
         assertTrue("Must recognize valid cached APK and transition to ReadyToInstall", state is UpdateUiState.ReadyToInstall)
         val readyState = state as UpdateUiState.ReadyToInstall
         assertEquals(targetFile.absolutePath, readyState.apkFile.absolutePath)
+    }
+
+    @Test
+    fun testResetSessionDismissal_repromptsOnNextAppLaunch() = runBlocking {
+        val newVersionCode = updateManager.currentVersionCode + 1
+        mockApiService.nextResponse = Response.success(
+            AppVersionDto(
+                versionCode = newVersionCode,
+                versionName = "1.3.0",
+                downloadUrl = "https://github.com/pvq-vn/Cinepvq/releases/latest/download/Cinepvq.apk",
+                sha256 = "a".repeat(64),
+                forceUpdate = false
+            )
+        )
+
+        // First launch: popup appears
+        assertTrue(updateManager.checkForUpdate(manualTrigger = false))
+        assertTrue(updateManager.uiState.value is UpdateUiState.UpdateAvailable)
+
+        // User dismisses ("Để sau")
+        updateManager.dismissOptionalUpdate()
+        assertEquals(UpdateUiState.Idle, updateManager.uiState.value)
+
+        // Same session: muted
+        updateManager.checkForUpdate(manualTrigger = false)
+        assertEquals(UpdateUiState.Idle, updateManager.uiState.value)
+
+        // User leaves app & re-opens app -> MainActivity calls resetSessionDismissal() then checkForUpdate(false)
+        updateManager.resetSessionDismissal()
+        assertTrue(updateManager.checkForUpdate(manualTrigger = false))
+        assertTrue("Popup must re-appear when user re-enters the app", updateManager.uiState.value is UpdateUiState.UpdateAvailable)
+    }
+
+    @Test
+    fun testDismissOptionalUpdate_clearsErrorState() = runBlocking {
+        mockApiService.shouldThrowException = true
+        updateManager.checkForUpdate(manualTrigger = true)
+        assertTrue(updateManager.uiState.value is UpdateUiState.Error)
+
+        updateManager.dismissOptionalUpdate()
+        assertEquals(UpdateUiState.Idle, updateManager.uiState.value)
     }
 }

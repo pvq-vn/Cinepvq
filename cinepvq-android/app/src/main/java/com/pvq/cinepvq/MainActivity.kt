@@ -141,6 +141,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private val externalRoute = MutableStateFlow<String?>(null)
+    private var shouldScanUpdateOnStart = true
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -206,6 +207,13 @@ class MainActivity : ComponentActivity() {
                     updatePipParams()
                 }
             }
+        }
+
+        if (savedInstanceState == null) {
+            CinepvqApp.instance.updateManager.resetSessionDismissal()
+            shouldScanUpdateOnStart = true
+        } else {
+            shouldScanUpdateOnStart = false
         }
 
         enableEdgeToEdge()
@@ -358,8 +366,25 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (shouldScanUpdateOnStart && !isInPictureInPictureMode && !isChangingConfigurations) {
+            shouldScanUpdateOnStart = false
+            lifecycleScope.launch {
+                kotlinx.coroutines.delay(700L)
+                try {
+                    CinepvqApp.instance.updateManager.checkForUpdate(manualTrigger = false)
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
     override fun onStop() {
         super.onStop()
+        if (!isChangingConfigurations && !isInPictureInPictureMode) {
+            shouldScanUpdateOnStart = true
+            CinepvqApp.instance.updateManager.resetSessionDismissal()
+        }
         val pm = CinepvqApp.instance.playbackManager
         val powerManager = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
         val isScreenOn = powerManager?.isInteractive ?: true

@@ -126,8 +126,18 @@ export class NguonCAdapter implements VideoSourceAdapter {
           }
     }
 
-    // 2. Fallback to passed embed URL if present
+    // 2. Fallback to passed embed URL if present (NEVER return full movie website pages as iframe!)
     if (!nguoncEmbedUrl || typeof nguoncEmbedUrl !== "string") {
+      return null;
+    }
+
+    const lowerFallback = nguoncEmbedUrl.trim().toLowerCase();
+    const isFullWebsitePage =
+      lowerFallback.includes("phimhdcss.com/") ||
+      lowerFallback.includes("chophim.wtf/") ||
+      lowerFallback.includes("vsmov.com/phim/") ||
+      /^https?:\/\/(?:www\.)?phimhdc\.com\/?(?:\?.*)?$/i.test(lowerFallback);
+    if (isFullWebsitePage) {
       return null;
     }
 

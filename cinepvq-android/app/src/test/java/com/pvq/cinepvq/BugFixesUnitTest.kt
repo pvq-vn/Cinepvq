@@ -409,4 +409,43 @@ class BugFixesUnitTest {
         assertArrayEquals(tsData, unwrapped)
         assertNotNull(HlsAdAndPngProcessor.detectFirstStegChunk(container, container.size))
     }
+
+    @Test
+    fun testPhimHdcssGuards_blocksFullWebpagesAndUnwrapsPlayerLinkM3u8() {
+        // Full movie site pages must be blocked from ever opening inside WebView
+        assertTrue(VideoSourceRepository.isFullWebpageUrl("https://phimhdcss.com/mat-kiem-soat-vi-em/tap-full-1020627"))
+        assertTrue(VideoSourceRepository.isFullWebpageUrl("https://phimhdcss.com/thon-phe-tinh-khong-2/tap-1-550534"))
+        assertTrue(VideoSourceRepository.isFullWebpageUrl("https://phimhdc.com/"))
+        assertTrue(VideoSourceRepository.isFullWebpageUrl("https://chophim.wtf/xem/dau-pha-thuong-khung"))
+        assertTrue(VideoSourceRepository.isPhimHdcssWatchPageUrl("https://phimhdcss.com/mat-kiem-soat-vi-em/tap-full-1020627"))
+
+        // Dedicated video player embeds must remain allowed
+        assertFalse(VideoSourceRepository.isFullWebpageUrl("https://embed12.streamc.xyz/embed.php?hash=abc"))
+        assertFalse(VideoSourceRepository.isFullWebpageUrl("https://player.abyssplayer.com/8K7QEz0ew"))
+        assertFalse(VideoSourceRepository.isPhimHdcssWatchPageUrl("https://embed12.streamc.xyz/embed.php?hash=abc"))
+
+        // player.php?link=...m3u8 must unwrap to direct CDN .m3u8 (never pass player.php to ExoPlayer!)
+        val unwrapped = VideoSourceRepository.extractDirectM3u8(
+            "https://phimhdc.com/player.php?link=https%3A%2F%2Fa.kvp1202.com%2F20261214%2FBES6XohK%2Findex.m3u8"
+        )
+        assertEquals("https://a.kvp1202.com/20261214/BES6XohK/index.m3u8", unwrapped)
+        assertNull(VideoSourceRepository.extractDirectM3u8("https://phimhdcss.com/mat-kiem-soat-vi-em/tap-full-1020627"))
+
+        // cleanSourceName must prioritize sourceId over URL and preserve accurate PhimHDCSS labels
+        val (nguoncName, _) = VideoSourceRepository.cleanSourceName(
+            "nguonc", "Server Dự Phòng", "Server Dự Phòng", "StreamC", "https://phimhdcss.com/mat-kiem-soat-vi-em/tap-full-1020627"
+        )
+        assertEquals("NguonC", nguoncName)
+
+        val (hdName, hdDisplay) = VideoSourceRepository.cleanSourceName(
+            "phimhdcss", "PhimHDCSS Direct HLS", "PhimHDCSS (HD)", "PhimHDCSS • HD", "https://a.kvp1202.com/20261214/BES6XohK/index.m3u8"
+        )
+        assertEquals("PhimHDCSS", hdName)
+        assertEquals("PhimHDCSS (HD)", hdDisplay)
+
+        val (_, fhdDisplay) = VideoSourceRepository.cleanSourceName(
+            "phimhdcss", "PhimHDCSS Native HLS", "PhimHDCSS (FHD)", "PhimHDCSS • VSM", "https://v8.streamvsmov.com/stream/abc/master.m3u8"
+        )
+        assertEquals("PhimHDCSS (FHD)", fhdDisplay)
+    }
 }

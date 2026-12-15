@@ -21,16 +21,16 @@ export async function GET(request: NextRequest) {
     }>(
       `SELECT
         c.id,
-        c.movie_slug,
+        m.slug AS movie_slug,
         c.content,
-        c.rating,
+        NULL::integer AS rating,
         c.created_at,
         u.email,
         u.username,
         m.name AS movie_name
        FROM public.comments c
        JOIN public.users u ON u.id = c.user_id
-       LEFT JOIN public.movies m ON m.slug = c.movie_slug
+       JOIN public.movies m ON m.id = c.movie_id
        ORDER BY c.created_at DESC
        LIMIT 100`
     );

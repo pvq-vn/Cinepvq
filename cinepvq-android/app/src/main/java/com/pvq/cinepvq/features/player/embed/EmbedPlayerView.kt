@@ -679,7 +679,16 @@ fun EmbedPlayerView(
                             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                                 val uri = request?.url ?: return false
                                 val scheme = uri.scheme ?: return false
+                                val host = uri.host?.lowercase() ?: ""
                                 if (scheme == "http" || scheme == "https") {
+                                    // Block redirects to full movie portals (e.g. phimhdc.com/ or phimhdcss.com/ homepage) inside player WebView
+                                    if (request.isForMainFrame && (
+                                        host == "phimhdcss.com" || host == "www.phimhdcss.com" ||
+                                        host == "phimhdc.com" || host == "www.phimhdc.com" ||
+                                        host == "chophim.wtf" || host == "www.chophim.wtf"
+                                    )) {
+                                        return true
+                                    }
                                     return false
                                 }
                                 return try {
@@ -694,12 +703,16 @@ fun EmbedPlayerView(
                             }
                         }
 
-                        if (normalizedUrl != "about:blank") {
+                        if (normalizedUrl != "about:blank" &&
+                            !com.pvq.cinepvq.data.player.VideoSourceRepository.isFullWebpageUrl(normalizedUrl)
+                        ) {
                             val headers = mutableMapOf<String, String>()
                             if (normalizedUrl.contains("streamc") || normalizedUrl.contains("nguonc")) {
                                 headers["Referer"] = "https://phim.nguonc.com/"
                             } else if (normalizedUrl.contains("vsmov")) {
                                 headers["Referer"] = "https://vsmov.com/"
+                            } else if (normalizedUrl.contains("abyssplayer")) {
+                                headers["Referer"] = "https://phimhdcss.com/"
                             }
                             loadUrl(normalizedUrl, headers)
                         } else {

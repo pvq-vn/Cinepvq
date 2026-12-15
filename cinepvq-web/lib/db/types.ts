@@ -21,6 +21,7 @@ export interface UserRow {
   password_hash: string;
   avatar_url: string | null;
   role: "user" | "admin" | "moderator";
+  status?: "active" | "suspended" | "banned";
   created_at: Date;
   updated_at: Date;
 }

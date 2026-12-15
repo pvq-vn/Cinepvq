@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireAdminUser } from "@/lib/auth/admin";
-import { queryPg } from "@/lib/db";
+import { isDbConfigured, queryPg } from "@/lib/db";
 
 export const dynamic = "force-dynamic";
 
@@ -46,6 +46,16 @@ export async function GET(request: NextRequest) {
   if (auth.errorResponse) return auth.errorResponse;
 
   try {
+    if (!isDbConfigured()) {
+      return NextResponse.json(
+        {
+          status: false,
+          message: "Cơ sở dữ liệu PostgreSQL (DATABASE_URL) chưa được cấu hình trên máy chủ.",
+        },
+        { status: 503 }
+      );
+    }
+
     const dbStart = Date.now();
     const countsRes = await queryPg<{
       users_count: string;
@@ -53,7 +63,6 @@ export async function GET(request: NextRequest) {
       episodes_count: string;
       history_count: string;
       favorites_count: string;
-      watchlist_count: string;
       comments_count: string;
       notifications_count: string;
       rankings_count: string;
@@ -64,7 +73,6 @@ export async function GET(request: NextRequest) {
         (SELECT COUNT(*) FROM public.episodes) AS episodes_count,
         (SELECT COUNT(*) FROM public.watch_history) AS history_count,
         (SELECT COUNT(*) FROM public.favorites) AS favorites_count,
-        (SELECT COUNT(*) FROM public.watchlist) AS watchlist_count,
         (SELECT COUNT(*) FROM public.comments) AS comments_count,
         (SELECT COUNT(*) FROM public.notifications) AS notifications_count,
         (SELECT COUNT(*) FROM public.platform_rankings_cache) AS rankings_count
@@ -72,7 +80,28 @@ export async function GET(request: NextRequest) {
     const dbLatencyMs = Date.now() - dbStart;
     const row = countsRes.rows[0];
 
-    // Recent watch activity
+    // Watchlist ("Xem sau") is stored in Supabase auth.users.raw_user_meta_data->'watchlist'
+    let watchlistCount = 0;
+    try {
+      const wlRes = await queryPg<{ total: string }>(`
+        SELECT COALESCE(
+          SUM(
+            CASE
+              WHEN jsonb_typeof(raw_user_meta_data->'watchlist') = 'array'
+              THEN jsonb_array_length(raw_user_meta_data->'watchlist')
+              ELSE 0
+            END
+          ),
+          0
+        ) AS total
+        FROM auth.users
+      `);
+      watchlistCount = Number(wlRes.rows[0]?.total || 0);
+    } catch {
+      watchlistCount = 0;
+    }
+
+    // Recent watch activity (watch_history links to movies & episodes via UUID foreign keys)
     const recentActivityRes = await queryPg<{
       id: string;
       movie_slug: string;
@@ -85,17 +114,18 @@ export async function GET(request: NextRequest) {
     }>(`
       SELECT
         wh.id,
-        wh.movie_slug,
-        wh.episode_slug,
-        wh.episode_name,
-        wh.watched_at,
+        m.slug AS movie_slug,
+        COALESCE(e.slug, '') AS episode_slug,
+        e.name AS episode_name,
+        wh.updated_at AS watched_at,
         u.email,
         u.username,
         m.name AS movie_name
       FROM public.watch_history wh
       JOIN public.users u ON u.id = wh.user_id
-      LEFT JOIN public.movies m ON m.slug = wh.movie_slug
-      ORDER BY wh.watched_at DESC
+      JOIN public.movies m ON m.id = wh.movie_id
+      LEFT JOIN public.episodes e ON e.id = wh.episode_id
+      ORDER BY wh.updated_at DESC
       LIMIT 8
     `);
 
@@ -132,7 +162,7 @@ export async function GET(request: NextRequest) {
         episodes: Number(row?.episodes_count || 0),
         watchHistory: Number(row?.history_count || 0),
         favorites: Number(row?.favorites_count || 0),
-        watchlist: Number(row?.watchlist_count || 0),
+        watchlist: watchlistCount,
         comments: Number(row?.comments_count || 0),
         notifications: Number(row?.notifications_count || 0),
         cachedPlatforms: Number(row?.rankings_count || 0),

@@ -14,16 +14,15 @@ export interface AppVersionResponse {
   forceUpdate: boolean;
 }
 
-const DEFAULT_VERSION_CODE = 6;
-const DEFAULT_VERSION_NAME = "1.2.2";
+const DEFAULT_VERSION_CODE = 7;
+const DEFAULT_VERSION_NAME = "1.2.3";
 const DEFAULT_TAG = `v${DEFAULT_VERSION_NAME}`;
 
 const DEFAULT_CHANGELOG = [
-  "Khôi phục phát trực tiếp từ CDN gốc cho KKPhim1, PhimHDCSS HD, K20 và VSMOV, loại bỏ lỗi 404/giật lag khi đi vòng qua proxy Vercel US-East",
-  "Sửa triệt để lỗi giải mã container PNG đa chunk (stEg) trên PhimHDCSS FHDC cho cả Web (hls.js + Safari fallback) và Android (SmartHlsDataSource), xóa bỏ tình trạng vỡ hình/đứng khung mỗi 1 MiB",
-  "Bổ sung bộ lọc quảng cáo trực tiếp trên trình duyệt cho KKPhim1 và khôi phục cấu hình đệm hls.js mượt mà",
-  "Sửa lỗi nhận diện sai iframe của NguonC (chứa tham số ?url=...m3u8) khiến VideoPlayer ép chạy HlsPlayer dẫn đến lỗi MANIFEST_PARSING_ERROR",
-  "Tăng tốc tải chi tiết phim bằng cách ưu tiên gọi trực tiếp API phimapi.com trước khi dự phòng về backend, đồng bộ đầy đủ với cả Web và App Android",
+  "Sửa triệt để nguồn phát PhimHDCSS trên Android và Web: trích xuất trực tiếp luồng HLS (HD/VSM + phụ đề) hoặc embed player thuần túy, chặn hoàn toàn việc hiển thị nguyên trang web phimhdcss.com/phimhdc.com trong WebView",
+  "Tự động quét bản cập nhật mới mỗi khi người dùng mở hoặc quay lại ứng dụng Android và hiển thị pop-up đề xuất cập nhật (vẫn giữ nút Kiểm tra cập nhật thủ công trong Cài đặt)",
+  "Khắc phục toàn bộ lỗi lệch schema trên Trang Quản Trị Hệ Thống (hiển thị chính xác số người dùng, phim, tập, lịch sử xem, yêu thích, xem sau, bình luận và BXH cache trên cả Web và App)",
+  "Bổ sung cột trạng thái tài khoản (018_users_status.sql) kèm phân quyền bảo mật cột trên Supabase và gửi Bearer token ổn định trên giao diện Admin Web",
 ];
 
 async function fetchReleaseSha256(downloadUrl: string): Promise<string> {

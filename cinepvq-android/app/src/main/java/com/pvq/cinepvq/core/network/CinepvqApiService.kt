@@ -115,7 +115,9 @@ interface CinepvqApiService {
 
     // ── App Version & Updates ─────────────────────────────────────────────────
     @GET("api/app/version")
-    suspend fun getAppVersion(): Response<AppVersionDto>
+    suspend fun getAppVersion(
+        @Query("t") timestamp: Long = System.currentTimeMillis()
+    ): Response<AppVersionDto>
 
     // ── Admin Portal Endpoints (Sole Admin Only) ──────────────────────────────
     @GET("api/admin/stats")

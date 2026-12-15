@@ -71,6 +71,11 @@ class CinepvqUpdateManager(
     val uiState: StateFlow<UpdateUiState> = _uiState.asStateFlow()
 
     private var dismissedVersionCode: Int? = null
+    private val isCheckInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    fun resetSessionDismissal() {
+        dismissedVersionCode = null
+    }
 
     private val downloadOkHttpClient: OkHttpClient = okHttpClient.newBuilder()
         .addNetworkInterceptor { chain ->
@@ -105,13 +110,20 @@ class CinepvqUpdateManager(
             Log.d(TAG, "Update operation already active; skipping check.")
             return@withContext false
         }
+        if (!manualTrigger && currentState is UpdateUiState.UpdateAvailable) {
+            return@withContext true
+        }
+        if (!isCheckInFlight.compareAndSet(false, true)) {
+            Log.d(TAG, "Update check already in progress; skipping duplicate request.")
+            return@withContext false
+        }
 
         if (manualTrigger) {
             _uiState.value = UpdateUiState.Checking
         }
 
         try {
-            val response = apiService.getAppVersion()
+            val response = apiService.getAppVersion(timestamp = System.currentTimeMillis())
             if (!response.isSuccessful) {
                 Log.w(TAG, "getAppVersion response failed with code ${response.code()}")
                 if (manualTrigger) {
@@ -147,6 +159,11 @@ class CinepvqUpdateManager(
                     return@withContext true
                 }
 
+                if (!manualTrigger && !isDownloadUrlTrusted(info.downloadUrl.trim())) {
+                    Log.w(TAG, "Update ${info.versionCode} has untrusted download URL; skipping automatic prompt.")
+                    return@withContext false
+                }
+
                 _uiState.value = UpdateUiState.UpdateAvailable(
                     versionInfo = info,
                     isForced = info.forceUpdate
@@ -169,6 +186,8 @@ class CinepvqUpdateManager(
                 _uiState.value = UpdateUiState.Idle
             }
             return@withContext false
+        } finally {
+            isCheckInFlight.set(false)
         }
     }
 
@@ -394,10 +413,25 @@ class CinepvqUpdateManager(
     }
 
     fun dismissOptionalUpdate() {
-        val current = _uiState.value
-        if (current is UpdateUiState.UpdateAvailable && !current.isForced) {
-            dismissedVersionCode = current.versionInfo.versionCode
-            _uiState.value = UpdateUiState.Idle
+        when (val current = _uiState.value) {
+            is UpdateUiState.UpdateAvailable -> {
+                if (!current.isForced) {
+                    dismissedVersionCode = current.versionInfo.versionCode
+                    _uiState.value = UpdateUiState.Idle
+                }
+            }
+            is UpdateUiState.ReadyToInstall -> {
+                if (!current.versionInfo.forceUpdate) {
+                    dismissedVersionCode = current.versionInfo.versionCode
+                    _uiState.value = UpdateUiState.Idle
+                }
+            }
+            is UpdateUiState.Error -> {
+                if (current.versionInfo?.forceUpdate != true) {
+                    _uiState.value = UpdateUiState.Idle
+                }
+            }
+            else -> {}
         }
     }
 

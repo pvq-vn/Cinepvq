@@ -6,13 +6,107 @@
 // (with HD direct m3u8 fallback).
 // ==============================================================================
 
-import type { VideoSourceAdapter, ResolveSourceOptions, ResolvedSource } from "../types";
+import type { VideoSourceAdapter, ResolveSourceOptions, ResolvedSource, SubtitleTrack } from "../types";
 import { getSlugSourceHint } from "@/services/unifiedCatalog";
+import { isDirectM3u8Url } from "@/lib/hlsCleaner";
 
 const PHIMHDCSS_BASE = "https://phimhdcss.com";
 const TIMEOUT_MS = 2800;
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
+
+const PHIMHDCSS_WATCH_PAGE_RE = /^https?:\/\/(?:www\.)?phimhdcss\.com\/[a-z0-9-]+\/(?:tap-[^"'\s?#]+|full[^"'\s?#]*)/i;
+
+async function resolveVsmovEmbedFromPhimHdcss(embedUrl: string): Promise<{
+  masterUrl: string;
+  embedOrigin: string;
+  subtitles: SubtitleTrack[];
+} | null> {
+  let embedOrigin = "https://v8.streamvsmov.com";
+  try {
+    embedOrigin = new URL(embedUrl).origin;
+  } catch {
+    // keep default
+  }
+
+  const hashFromUrl = embedUrl.match(/\/video\/([a-f0-9-]{8,})/i)?.[1] || "";
+  const html = await fetchHtmlSafe(embedUrl, `${PHIMHDCSS_BASE}/`);
+
+  let masterUrl = "";
+  const subtitles: SubtitleTrack[] = [];
+
+  if (html) {
+    const enableSigned = /enableSignedUrl\s*:\s*true/i.test(html);
+    if (enableSigned) {
+      const signedM = html.match(/signedMasterUrl\s*:\s*["']([^"']+)["']/);
+      if (signedM?.[1]) {
+        try {
+          masterUrl = new URL(signedM[1], embedOrigin).toString();
+        } catch {
+          masterUrl = signedM[1];
+        }
+      }
+    }
+    if (!masterUrl) {
+      const baseM = html.match(/const\s+baseUrl\s*=\s*["']([^"']+)["']/);
+      const hashM = html.match(/const\s+videoHash\s*=\s*["']([^"']+)["']/);
+      const hash = hashM?.[1] || hashFromUrl;
+      if (hash) {
+        const base = (baseM?.[1] || embedOrigin).replace(/\/+$/, "");
+        masterUrl = `${base}/stream/${hash}/master.m3u8`;
+      }
+    }
+    if (!masterUrl) {
+      const directM = html.match(/https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*/i);
+      if (directM?.[0]) masterUrl = directM[0];
+    }
+
+    const subArrayMatch = html.match(/subtitles\s*:\s*(\[[\s\S]*?\])\s*,/);
+    if (subArrayMatch?.[1]) {
+      try {
+        const rawSubs = JSON.parse(subArrayMatch[1]) as Array<{
+          url?: string;
+          code?: string;
+          name?: string;
+        }>;
+        for (const sub of rawSubs) {
+          if (!sub?.url) continue;
+          let absSub = sub.url;
+          try {
+            absSub = new URL(sub.url, embedOrigin).toString();
+          } catch {
+            // keep raw
+          }
+          const code = (sub.code || "vi").toLowerCase();
+          const lang = code.startsWith("vie") || code === "vi" ? "vi" : code.slice(0, 2);
+          const label =
+            lang === "vi"
+              ? "Tiếng Việt"
+              : lang === "en"
+              ? "English"
+              : lang === "zh"
+              ? "中文"
+              : sub.name || lang.toUpperCase();
+          subtitles.push({
+            label,
+            lang,
+            url: `/api/hls-proxy?url=${encodeURIComponent(absSub)}&vtt=1&ref=${encodeURIComponent(embedUrl)}`,
+            rawUrl: absSub,
+          });
+        }
+      } catch {
+        // ignore subtitle parse errors
+      }
+    }
+  }
+
+  if (!masterUrl && hashFromUrl) {
+    masterUrl = `${embedOrigin}/stream/${hashFromUrl}/master.m3u8`;
+  }
+
+  if (!masterUrl || !isDirectM3u8Url(masterUrl)) return null;
+  return { masterUrl, embedOrigin, subtitles };
+}
 
 // Cache slug -> PhimHDCSS detail URL and detail URL -> episode links for sub-second episode switches
 const detailUrlCache = new Map<string, { url: string; expiresAt: number }>();
@@ -161,8 +255,8 @@ export class PhimHdcssAdapter implements VideoSourceAdapter {
   readonly priority = 2;
 
   async resolveStream(options: ResolveSourceOptions): Promise<ResolvedSource | null> {
-    const { slug, title, episode = 1, serverName } = options;
-    if (!slug && !title) return null;
+    const { slug, title, episode = 1, serverName, nguoncEmbedUrl } = options;
+    if (!slug && !title && !nguoncEmbedUrl) return null;
 
     // PhimHDCSS streams are primarily Vietsub; skip if user strictly requested Thuyết Minh / Lồng Tiếng
     const reqServer = (serverName || "").toLowerCase();
@@ -170,81 +264,65 @@ export class PhimHdcssAdapter implements VideoSourceAdapter {
     const isLT = /l[oồ]ng\s*ti[eế]ng/i.test(reqServer);
     if (isTM || isLT) return null;
 
-    const detailUrl = await findPhimHdcssDetailUrl(slug, title);
-    if (!detailUrl) return null;
+    let matchedEpUrl: string | null = null;
+    let refererUrl = PHIMHDCSS_BASE;
 
-    let epLinks: string[] = [];
-    const cachedEps = detailEpisodesCache.get(detailUrl);
-    if (cachedEps && cachedEps.expiresAt > Date.now()) {
-      epLinks = cachedEps.epLinks;
+    // Fast 1-hop path: if caller passed a PhimHDCSS episode watch URL from unifiedCatalog, use it directly
+    if (nguoncEmbedUrl && PHIMHDCSS_WATCH_PAGE_RE.test(nguoncEmbedUrl.trim())) {
+      matchedEpUrl = nguoncEmbedUrl.trim();
     } else {
-      const detailHtml = await fetchHtmlSafe(detailUrl, PHIMHDCSS_BASE);
-      if (!detailHtml) return null;
+      const detailUrl = await findPhimHdcssDetailUrl(slug, title);
+      if (!detailUrl) return null;
+      refererUrl = detailUrl;
 
-      // Extract episode URLs from detail page (format: https://phimhdcss.com/{slug}/tap-{n}-{epId} or /full-{epId})
-      epLinks = [
-        ...new Set(
-          [
-            ...detailHtml.matchAll(
-              /href="(https:\/\/phimhdcss\.com\/[a-z0-9-]+\/(?:tap-[^"'\s]+|full[^"'\s]*))"/gi
-            ),
-          ].map((m) => m[1])
-        ),
-      ];
-      if (epLinks.length > 0) {
-        if (detailEpisodesCache.size > 300) {
-          const oldest = detailEpisodesCache.keys().next().value;
-          if (oldest) detailEpisodesCache.delete(oldest);
+      let epLinks: string[] = [];
+      const cachedEps = detailEpisodesCache.get(detailUrl);
+      if (cachedEps && cachedEps.expiresAt > Date.now()) {
+        epLinks = cachedEps.epLinks;
+      } else {
+        const detailHtml = await fetchHtmlSafe(detailUrl, PHIMHDCSS_BASE);
+        if (!detailHtml) return null;
+
+        // Extract episode URLs from detail page (format: https://phimhdcss.com/{slug}/tap-{n}-{epId} or /full-{epId})
+        epLinks = [
+          ...new Set(
+            [
+              ...detailHtml.matchAll(
+                /href="(https:\/\/phimhdcss\.com\/[a-z0-9-]+\/(?:tap-[^"'\s]+|full[^"'\s]*))"/gi
+              ),
+            ].map((m) => m[1])
+          ),
+        ];
+        if (epLinks.length > 0) {
+          if (detailEpisodesCache.size > 300) {
+            const oldest = detailEpisodesCache.keys().next().value;
+            if (oldest) detailEpisodesCache.delete(oldest);
+          }
+          detailEpisodesCache.set(detailUrl, {
+            epLinks,
+            expiresAt: Date.now() + 30 * 60 * 1000,
+          });
         }
-        detailEpisodesCache.set(detailUrl, {
-          epLinks,
-          expiresAt: Date.now() + 30 * 60 * 1000,
-        });
       }
+
+      if (epLinks.length === 0) return null;
+
+      matchedEpUrl =
+        epLinks.find((u) => new RegExp(`/tap-0*${episode}-\\d+$`, "i").test(u)) ||
+        (episode === 1
+          ? epLinks.find((u) => /\/(?:full|tap-full|tap-0*1)(?:-\d+)?$/i.test(u)) || epLinks[0]
+          : null);
     }
-
-    if (epLinks.length === 0) return null;
-
-    const matchedEpUrl =
-      epLinks.find((u) => new RegExp(`/tap-0*${episode}-\\d+$`, "i").test(u)) ||
-      (episode === 1
-        ? epLinks.find((u) => /\/(?:full|tap-0*1)(?:-\d+)?$/i.test(u)) || epLinks[0]
-        : null);
 
     if (!matchedEpUrl) return null;
 
-    const watchHtml = await fetchHtmlSafe(matchedEpUrl, detailUrl);
+    const watchHtml = await fetchHtmlSafe(matchedEpUrl, refererUrl);
     if (!watchHtml) return null;
 
     const decodedServers = decodeRealServerMap(watchHtml);
     if (decodedServers.length === 0) return null;
 
-    // Priority 1: FHDC (tiktok.phimhdc.com/embed/... -> ultra-fast ByteImg CDN HLS!)
-    // Return immediately without extra 4th probe hop; /api/hls-proxy extracts & caches manifest on load.
-    const fhdc = decodedServers.find(
-      (s) =>
-        s.url.includes("tiktok.phimhdc.com/embed/") ||
-        (s.label.toUpperCase().startsWith("FHDC") && s.url.includes("phimhdc"))
-    );
-    if (fhdc) {
-      return {
-        sourceId: this.sourceId,
-        name: "PhimHDCSS FHDC (Siêu nhanh • Không QC)",
-        displayName: "PhimHDCSS (FHDC)",
-        type: "hls",
-        url: `/api/hls-proxy?phimhdcssEmbed=${encodeURIComponent(fhdc.url)}`,
-        rawUrl: fhdc.url,
-        priority: this.priority,
-        quality: "FHD",
-        serverName: "PhimHDCSS • FHDC",
-        isAvailable: true,
-        headers: { Referer: `${PHIMHDCSS_BASE}/` },
-        stripPng: true,
-        adFree: true,
-      };
-    }
-
-    // Priority 2: HD server wrapping a direct .m3u8 link (`phimhdc.com/player.php?link=...m3u8`)
+    // Priority 1: Direct .m3u8 HD server (unwraps `phimhdc.com/player.php?link=...m3u8`)
     const hdServer = decodedServers.find(
       (s) => s.url.includes(".m3u8") && !s.url.includes("streamxemphimhd")
     );
@@ -258,7 +336,7 @@ export class PhimHdcssAdapter implements VideoSourceAdapter {
           // ignore
         }
       }
-      if (directM3u8.includes(".m3u8")) {
+      if (isDirectM3u8Url(directM3u8)) {
         return {
           sourceId: this.sourceId,
           name: "PhimHDCSS Direct HLS (Đã cắt QC)",
@@ -268,11 +346,59 @@ export class PhimHdcssAdapter implements VideoSourceAdapter {
           rawUrl: directM3u8,
           priority: this.priority,
           quality: "FHD",
-          serverName: `PhimHDCSS • ${hdServer.label}`,
+          serverName: `PhimHDCSS • ${hdServer.label || "HD"}`,
           isAvailable: true,
           adFree: true,
         };
       }
+    }
+
+    // Priority 2: VSM server (`streamvsmov.com/video/<hash>`) -> extract native HLS master.m3u8 + WebVTT
+    const vsmServer = decodedServers.find(
+      (s) => s.url.includes("streamvsmov.com/video/") || s.url.includes("vsmov.com/video/")
+    );
+    if (vsmServer) {
+      const vsmResolved = await resolveVsmovEmbedFromPhimHdcss(vsmServer.url);
+      if (vsmResolved) {
+        return {
+          sourceId: this.sourceId,
+          name: "PhimHDCSS Native HLS (FHD • Không QC)",
+          displayName: "PhimHDCSS (FHD)",
+          type: "hls",
+          url: vsmResolved.masterUrl,
+          rawUrl: vsmResolved.masterUrl,
+          priority: this.priority,
+          quality: "FHD",
+          serverName: `PhimHDCSS • ${vsmServer.label || "VSM"}`,
+          isAvailable: true,
+          headers: {
+            Referer: vsmServer.url,
+            Origin: vsmResolved.embedOrigin,
+          },
+          subtitles: vsmResolved.subtitles.length > 0 ? vsmResolved.subtitles : undefined,
+          stripPng: true,
+          adFree: true,
+        };
+      }
+    }
+
+    // Priority 3: Pure dedicated video player iframe (StreamC / AbyssPlayer) — NEVER the full phimhdcss.com webpage!
+    const pureEmbedServer =
+      decodedServers.find((s) => /embed\d*\.streamc\.xyz\/embed\.php/i.test(s.url)) ||
+      decodedServers.find((s) => /player\.abyssplayer\.com\//i.test(s.url));
+    if (pureEmbedServer) {
+      return {
+        sourceId: this.sourceId,
+        name: "PhimHDCSS (Embed Player)",
+        displayName: "PhimHDCSS (Embed)",
+        type: "iframe",
+        url: pureEmbedServer.url,
+        rawUrl: pureEmbedServer.url,
+        priority: this.priority,
+        quality: "FHD",
+        serverName: `PhimHDCSS • ${pureEmbedServer.label || "Embed"}`,
+        isAvailable: true,
+      };
     }
 
     return null;

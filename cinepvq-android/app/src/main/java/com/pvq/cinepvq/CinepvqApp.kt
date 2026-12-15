@@ -88,12 +88,6 @@ class CinepvqApp : Application(), SingletonImageLoader.Factory {
                     userSyncRepository.syncAll()
                 }
             } catch (_: Exception) {}
-
-            try {
-                // Check for updates non-blockingly after initial sync
-                delay(2000)
-                updateManager.checkForUpdate(manualTrigger = false)
-            } catch (_: Exception) {}
         }
     }
 

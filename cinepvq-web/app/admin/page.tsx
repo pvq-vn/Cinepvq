@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
 import { useUserStore } from "@/hooks/useUserStore";
+import { getAuthHeaders } from "@/services/userSyncManager";
 import {
   ShieldCheck,
   ShieldAlert,
@@ -119,6 +120,7 @@ export default function AdminPortalPage() {
   const authLoading = !mounted;
   const [activeTab, setActiveTab] = useState<AdminTab>("overview");
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [apiError, setApiError] = useState<string | null>(null);
 
   // Overview state
   const [stats, setStats] = useState<AdminStatsPayload | null>(null);
@@ -168,10 +170,18 @@ export default function AdminPortalPage() {
   const fetchStats = useCallback(async () => {
     if (!isSoleAdmin) return;
     setLoadingStats(true);
+    setApiError(null);
     try {
-      const res = await fetch("/api/admin/stats");
+      const headers = await getAuthHeaders();
+      const res = await fetch("/api/admin/stats", { headers, cache: "no-store" });
       const data = await res.json();
-      if (data?.status) setStats(data);
+      if (res.ok && data?.status) {
+        setStats(data);
+      } else {
+        setApiError(data?.message || `Không thể tải thống kê hệ thống (HTTP ${res.status})`);
+      }
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : "Lỗi kết nối máy chủ quản trị");
     } finally {
       setLoadingStats(false);
     }
@@ -181,15 +191,22 @@ export default function AdminPortalPage() {
     async (q = movieSearch, page = moviePage) => {
       if (!isSoleAdmin) return;
       setLoadingMovies(true);
+      setApiError(null);
       try {
+        const headers = await getAuthHeaders();
         const res = await fetch(
-          `/api/admin/movies?q=${encodeURIComponent(q)}&page=${page}&limit=15`
+          `/api/admin/movies?q=${encodeURIComponent(q)}&page=${page}&limit=15`,
+          { headers, cache: "no-store" }
         );
         const data = await res.json();
-        if (data?.status) {
+        if (res.ok && data?.status) {
           setMovies(data.items || []);
           setMovieTotalPages(data.paginate?.total_page || 1);
+        } else {
+          setApiError(data?.message || `Không thể tải danh sách phim (HTTP ${res.status})`);
         }
+      } catch (err) {
+        setApiError(err instanceof Error ? err.message : "Lỗi tải danh sách phim");
       } finally {
         setLoadingMovies(false);
       }
@@ -200,12 +217,18 @@ export default function AdminPortalPage() {
   const fetchCrawlerStatus = useCallback(async () => {
     if (!isSoleAdmin) return;
     setLoadingCrawler(true);
+    setApiError(null);
     try {
-      const res = await fetch("/api/admin/crawler");
+      const headers = await getAuthHeaders();
+      const res = await fetch("/api/admin/crawler", { headers, cache: "no-store" });
       const data = await res.json();
-      if (data?.status) {
+      if (res.ok && data?.status) {
         setCrawlerCaches(data.caches || []);
+      } else {
+        setApiError(data?.message || `Không thể tải trạng thái crawler (HTTP ${res.status})`);
       }
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : "Lỗi tải trạng thái crawler");
     } finally {
       setLoadingCrawler(false);
     }
@@ -215,12 +238,21 @@ export default function AdminPortalPage() {
     async (q = userSearch) => {
       if (!isSoleAdmin) return;
       setLoadingUsers(true);
+      setApiError(null);
       try {
-        const res = await fetch(`/api/admin/users?q=${encodeURIComponent(q)}`);
+        const headers = await getAuthHeaders();
+        const res = await fetch(`/api/admin/users?q=${encodeURIComponent(q)}`, {
+          headers,
+          cache: "no-store",
+        });
         const data = await res.json();
-        if (data?.status) {
+        if (res.ok && data?.status) {
           setUsersList(data.users || []);
+        } else {
+          setApiError(data?.message || `Không thể tải danh sách người dùng (HTTP ${res.status})`);
         }
+      } catch (err) {
+        setApiError(err instanceof Error ? err.message : "Lỗi tải danh sách người dùng");
       } finally {
         setLoadingUsers(false);
       }
@@ -231,12 +263,18 @@ export default function AdminPortalPage() {
   const fetchEngagement = useCallback(async () => {
     if (!isSoleAdmin) return;
     setLoadingEngagement(true);
+    setApiError(null);
     try {
-      const res = await fetch("/api/admin/comments");
+      const headers = await getAuthHeaders();
+      const res = await fetch("/api/admin/comments", { headers, cache: "no-store" });
       const data = await res.json();
-      if (data?.status) {
+      if (res.ok && data?.status) {
         setCommentsList(data.comments || []);
+      } else {
+        setApiError(data?.message || `Không thể tải bình luận (HTTP ${res.status})`);
       }
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : "Lỗi tải bình luận");
     } finally {
       setLoadingEngagement(false);
     }
@@ -266,9 +304,10 @@ export default function AdminPortalPage() {
     if (!cleanSlug) return;
     setActionBusy(true);
     try {
+      const headers = await getAuthHeaders();
       const res = await fetch("/api/admin/movies", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ action: "enrich", slug: cleanSlug }),
       });
       const data = await res.json();
@@ -287,9 +326,10 @@ export default function AdminPortalPage() {
   const handleFixAllEpisodeNames = async () => {
     setActionBusy(true);
     try {
+      const headers = await getAuthHeaders();
       const res = await fetch("/api/admin/movies", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ action: "fix_episodes" }),
       });
       const data = await res.json();
@@ -304,9 +344,10 @@ export default function AdminPortalPage() {
     field: "is_featured" | "is_hidden"
   ) => {
     const nextVal = !movie[field];
+    const headers = await getAuthHeaders();
     const res = await fetch("/api/admin/movies", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({
         action: "update",
         slug: movie.slug,
@@ -319,6 +360,8 @@ export default function AdminPortalPage() {
       setMovies((prev) =>
         prev.map((m) => (m.slug === movie.slug ? { ...m, [field]: nextVal } : m))
       );
+    } else {
+      showToast(data?.message || "Không thể cập nhật phim");
     }
   };
 
@@ -327,9 +370,10 @@ export default function AdminPortalPage() {
     if (!editingMovie) return;
     setActionBusy(true);
     try {
+      const headers = await getAuthHeaders();
       const res = await fetch("/api/admin/movies", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           action: "update",
           slug: editingMovie.slug,
@@ -347,6 +391,8 @@ export default function AdminPortalPage() {
         showToast(data.message);
         setEditingMovie(null);
         fetchMovies(movieSearch, moviePage);
+      } else {
+        showToast(data?.message || "Không thể lưu thông tin phim");
       }
     } finally {
       setActionBusy(false);
@@ -355,15 +401,18 @@ export default function AdminPortalPage() {
 
   const handleDeleteMovie = async (slug: string) => {
     if (!confirm(`Bạn có chắc muốn xóa phim "${slug}" khỏi CSDL nội bộ?`)) return;
+    const headers = await getAuthHeaders();
     const res = await fetch("/api/admin/movies", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ action: "delete", slug }),
     });
     const data = await res.json();
     if (data?.status) {
       showToast(data.message);
       fetchMovies(movieSearch, moviePage);
+    } else {
+      showToast(data?.message || "Không thể xóa phim");
     }
   };
 
@@ -372,9 +421,10 @@ export default function AdminPortalPage() {
   ) => {
     setActionBusy(true);
     try {
+      const headers = await getAuthHeaders();
       const res = await fetch("/api/admin/crawler", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ action, limit: 8 }),
       });
       const data = await res.json();
@@ -392,9 +442,10 @@ export default function AdminPortalPage() {
   const handleToggleUserStatus = async (u: AdminUserRow) => {
     if (u.email.toLowerCase() === SOLE_ADMIN_EMAIL) return;
     const nextStatus = u.status === "active" ? "suspended" : "active";
+    const headers = await getAuthHeaders();
     const res = await fetch("/api/admin/users", {
       method: "PATCH",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ userId: u.id, status: nextStatus }),
     });
     const data = await res.json();
@@ -411,13 +462,17 @@ export default function AdminPortalPage() {
   };
 
   const handleDeleteComment = async (id: string) => {
+    const headers = await getAuthHeaders();
     const res = await fetch(`/api/admin/comments?id=${encodeURIComponent(id)}`, {
       method: "DELETE",
+      headers,
     });
     const data = await res.json();
     if (data?.status) {
       showToast(data.message);
       setCommentsList((prev) => prev.filter((c) => c.id !== id));
+    } else {
+      showToast(data?.message || "Không thể xóa bình luận");
     }
   };
 
@@ -426,9 +481,10 @@ export default function AdminPortalPage() {
     if (!notifTitle.trim() || !notifMessage.trim()) return;
     setActionBusy(true);
     try {
+      const headers = await getAuthHeaders();
       const res = await fetch("/api/admin/notifications", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           title: notifTitle,
           message: notifMessage,
@@ -442,6 +498,8 @@ export default function AdminPortalPage() {
         setNotifTitle("");
         setNotifMessage("");
         setNotifMovieSlug("");
+      } else {
+        showToast(data?.message || "Không thể gửi thông báo");
       }
     } finally {
       setActionBusy(false);
@@ -582,6 +640,23 @@ export default function AdminPortalPage() {
             </button>
           ))}
         </div>
+
+        {/* Visible Error Banner when Admin API returns an error */}
+        {apiError && (
+          <div className="rounded-2xl bg-rose-500/10 border border-rose-500/30 px-4 py-3 text-xs sm:text-sm font-semibold text-rose-500 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <XCircle className="h-4 w-4 shrink-0" />
+              <span>{apiError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setApiError(null)}
+              className="text-xs underline hover:no-underline shrink-0"
+            >
+              Đóng
+            </button>
+          </div>
+        )}
 
         {/* TAB 1: OVERVIEW & HEALTH */}
         {activeTab === "overview" && (

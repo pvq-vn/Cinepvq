@@ -51,11 +51,16 @@ export async function GET(request: NextRequest) {
     });
   } catch (err) {
     console.error("[API Video Sources] Error resolving sources:", err);
+    const isSafeFallbackEmbed =
+      Boolean(nguoncEmbedUrl) &&
+      !/phimhdcss\.com\/|chophim\.wtf\/|vsmov\.com\/phim\/|^https?:\/\/(?:www\.)?phimhdc\.com\/?$/i.test(
+        nguoncEmbedUrl || ""
+      );
     return NextResponse.json(
       {
         status: "error",
         message: err instanceof Error ? err.message : "Failed to resolve sources",
-        sources: nguoncEmbedUrl
+        sources: isSafeFallbackEmbed && nguoncEmbedUrl
           ? [
               {
                 sourceId: "nguonc",
